@@ -1,0 +1,30 @@
+# Reusable local CI/CD image for Antigravity Token Dashboard (GoFrame v2 + React)
+# Build once and keep locally:
+#   docker compose -f hack/docker-compose.ci.yml build
+# Or with a custom base mirror:
+#   docker compose -f hack/docker-compose.ci.yml build --build-arg NODE_IMAGE=docker.1ms.run/library/node:22-bookworm-slim
+
+ARG NODE_IMAGE=node:22-bookworm-slim
+FROM ${NODE_IMAGE}
+
+ARG GO_VERSION=1.27.3
+ARG GO_DL_BASE=https://golang.google.cn/dl
+ARG GOPROXY=https://goproxy.cn,direct
+ARG PNPM_VERSION=10.11.1
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    GOPROXY=${GOPROXY} \
+    GOTOOLCHAIN=auto \
+    GOPATH=/root/go \
+    PATH=/usr/local/go/bin:/root/go/bin:${PATH}
+
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends curl zip tar ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "${GO_DL_BASE}/go${GO_VERSION}.linux-amd64.tar.gz" | tar -C /usr/local -xz \
+    && corepack enable \
+    && corepack prepare "pnpm@${PNPM_VERSION}" --activate \
+    && go install github.com/gogf/gf/cmd/gf/v2@latest \
+    && go version && node -v && pnpm -v && gf -v
+
+WORKDIR /work

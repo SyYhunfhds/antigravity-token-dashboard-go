@@ -1,0 +1,233 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  frontend:
+    name: Build React Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install, typecheck, and build
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web typecheck
+          pnpm --dir web build
+
+      - name: Upload web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  build-cross:
+    name: Build Windows & Linux (gf build)
+    runs-on: ubuntu-latest
+    needs: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download embedded frontend assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: assets/dashboard
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install GoFrame CLI (gf)
+        run: |
+          go install github.com/gogf/gf/cmd/gf/v2@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Cross-compile Windows & Linux via gf build
+        run: |
+          gf build --system windows --arch amd64,386 --extra '-trimpath -ldflags="-s -w -H=windowsgui"'
+          gf build --system linux --arch amd64,386 --extra '-trimpath -ldflags="-s -w"'
+
+      - name: Package Windows & Linux archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          mkdir -p release-out
+
+          for ARCH in amd64 386; do
+            STAGE="stage-win-${ARCH}"
+            mkdir -p "${STAGE}/bin/windows_${ARCH}" "${STAGE}/manifest/config"
+            cp "bin/windows_${ARCH}/antigravity-dashboard.exe" "${STAGE}/bin/windows_${ARCH}/"
+            cp open_dashboard_go.bat README.md LICENSE "${STAGE}/"
+            cp manifest/config/config.example.yaml "${STAGE}/manifest/config/"
+            (cd "${STAGE}" && zip -r "../release-out/antigravity-dashboard-${TAG}-windows-${ARCH}.zip" .)
+            rm -rf "${STAGE}"
+          done
+
+          for ARCH in amd64 386; do
+            STAGE="stage-linux-${ARCH}"
+            mkdir -p "${STAGE}/bin/linux_${ARCH}" "${STAGE}/manifest/config"
+            cp "bin/linux_${ARCH}/antigravity-dashboard" "${STAGE}/bin/linux_${ARCH}/"
+            chmod +x "${STAGE}/bin/linux_${ARCH}/antigravity-dashboard"
+            cp open_dashboard_go.sh README.md LICENSE "${STAGE}/"
+            chmod +x "${STAGE}/open_dashboard_go.sh"
+            cp manifest/config/config.example.yaml "${STAGE}/manifest/config/"
+            tar -czf "release-out/antigravity-dashboard-${TAG}-linux-${ARCH}.tar.gz" -C "${STAGE}" .
+            rm -rf "${STAGE}"
+          done
+
+      - name: Upload Windows & Linux archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cross
+          path: release-out/*
+          retention-days: 1
+
+      - name: Upload Windows & Linux raw binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bins-cross
+          path: |
+            bin/windows_amd64/antigravity-dashboard.exe
+            bin/windows_386/antigravity-dashboard.exe
+            bin/linux_amd64/antigravity-dashboard
+            bin/linux_386/antigravity-dashboard
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS Native Cocoa Tray (CGO_ENABLED=1)
+    runs-on: macos-15
+    needs: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download embedded frontend assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: assets/dashboard
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install GoFrame CLI (gf)
+        run: |
+          go install github.com/gogf/gf/cmd/gf/v2@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build macOS arm64 & amd64 via gf build (CGO_ENABLED=1)
+        run: |
+          CGO_ENABLED=1 gf build --system darwin --arch arm64 --cgo --extra '-trimpath -ldflags="-s -w"'
+          CGO_ENABLED=1 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" \
+            gf build --system darwin --arch amd64 --cgo --extra '-trimpath -ldflags="-s -w"'
+
+      - name: Package macOS archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          mkdir -p release-out
+
+          for ARCH in arm64 amd64; do
+            STAGE="stage-darwin-${ARCH}"
+            mkdir -p "${STAGE}/bin/darwin_${ARCH}" "${STAGE}/manifest/config"
+            cp "bin/darwin_${ARCH}/antigravity-dashboard" "${STAGE}/bin/darwin_${ARCH}/"
+            chmod +x "${STAGE}/bin/darwin_${ARCH}/antigravity-dashboard"
+            cp open_dashboard_go.command README.md LICENSE "${STAGE}/"
+            chmod +x "${STAGE}/open_dashboard_go.command"
+            cp manifest/config/config.example.yaml "${STAGE}/manifest/config/"
+            tar -czf "release-out/antigravity-dashboard-${TAG}-darwin-${ARCH}.tar.gz" -C "${STAGE}" .
+            rm -rf "${STAGE}"
+          done
+
+      - name: Upload macOS archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-out/*
+          retention-days: 1
+
+      - name: Upload macOS raw binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bins-macos
+          path: |
+            bin/darwin_arm64/antigravity-dashboard
+            bin/darwin_amd64/antigravity-dashboard
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-cross, build-macos]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: Download raw binaries for all-in-one bundle
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bins-*
+          merge-multiple: true
+          path: bundle-bins
+
+      - name: Build all-in-one archive & SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          STAGE="Antigravity-Dashboard-${TAG}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/manifest/config"
+          cp -R bundle-bins/* "${STAGE}/bin/"
+          chmod +x "${STAGE}"/bin/linux_*/antigravity-dashboard "${STAGE}"/bin/darwin_*/antigravity-dashboard
+          cp open_dashboard_go.bat open_dashboard_go.sh open_dashboard_go.command build_mac.sh README.md LICENSE "${STAGE}/"
+          chmod +x "${STAGE}/open_dashboard_go.sh" "${STAGE}/open_dashboard_go.command" "${STAGE}/build_mac.sh"
+          cp manifest/config/config.example.yaml "${STAGE}/manifest/config/"
+          zip -r "dist-release/Antigravity-Dashboard-${TAG}-all.zip" "${STAGE}"
+          rm -rf "${STAGE}"
+
+          (cd dist-release && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist-release
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*
+          generate_release_notes: true
