@@ -136,8 +136,14 @@ export async function getSyncStatus(): Promise<SyncState | null> {
   }
 }
 
-export async function getTeamUsage(revision?: string): Promise<{ status: number; data: TeamUsagePayload | null }> {
-  const query = revision ? `?revision=${encodeURIComponent(revision)}` : '';
+export async function getTeamUsage(
+  revision?: string,
+  group?: string,
+): Promise<{ status: number; data: TeamUsagePayload | null }> {
+  const params = new URLSearchParams();
+  if (group) params.set('group', group);
+  if (revision) params.set('revision', revision);
+  const query = params.toString() ? `?${params.toString()}` : '';
   const res = await fetch(`/__dashboard/team-usage${query}`, {
     method: 'GET',
     headers: { 'X-Dashboard-Action': 'team-usage' },

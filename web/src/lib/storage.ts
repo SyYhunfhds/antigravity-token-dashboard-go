@@ -55,3 +55,7 @@ export function isOneOf<const T extends readonly string[]>(
 export function isBoolean(value: unknown): value is boolean {
   return typeof value === 'boolean';
 }
+
+export function isString(value: unknown): value is string {
+  return typeof value === 'string';
+}

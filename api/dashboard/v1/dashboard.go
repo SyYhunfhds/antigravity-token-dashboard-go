@@ -1,6 +1,8 @@
 package v1
 
 import (
+	"encoding/json"
+
 	"antigravity-token-dashboard-go/internal/config"
 	"github.com/gogf/gf/v2/frame/g"
 )
@@ -75,25 +77,33 @@ type UpdatePostReq struct {
 
 type UpdatePostRes struct{}
 
+type GroupItem struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 type TeamUsageGetReq struct {
 	g.Meta   `path:"/team-usage" method:"get" tags:"Dashboard" summary:"Get team usage view"`
-	Revision string `in:"query" json:"revision"`
+	Revision string `in:"query" p:"revision" json:"revision"`
+	Group    string `in:"query" p:"group" json:"group"`
 }
 
 type TeamUsageGetRes struct {
-	Member       string              `json:"member"`
-	Nickname     string              `json:"nickname"`
-	Color        any                 `json:"color"`
-	Group        string              `json:"group"`
-	Groups       []map[string]string `json:"groups"`
-	Status       string              `json:"status"`
-	LastSync     any                 `json:"lastSync"`
-	Revision     any                 `json:"revision"`
-	Members      []any               `json:"members,omitempty"`
-	Rows         []any               `json:"rows,omitempty"`
-	Hourly       []any               `json:"hourly,omitempty"`
-	CycleSplits  []any               `json:"cycle_splits,omitempty"`
-	MemberColors map[string]any      `json:"member_colors,omitempty"`
+	Member       string             `json:"member"`
+	Nickname     string             `json:"nickname"`
+	Color        *string            `json:"color"`
+	Group        string             `json:"group"`
+	OwnGroup     string             `json:"own_group"`
+	IsPeeking    bool               `json:"is_peeking"`
+	Groups       []GroupItem        `json:"groups"`
+	Status       string             `json:"status"`
+	LastSync     *int64             `json:"lastSync"`
+	Revision     *string            `json:"revision"`
+	Members      *[]json.RawMessage `json:"members,omitempty"`
+	Rows         *[]json.RawMessage `json:"rows,omitempty"`
+	Hourly       *[]json.RawMessage `json:"hourly,omitempty"`
+	CycleSplits  *[]json.RawMessage `json:"cycle_splits,omitempty"`
+	MemberColors *map[string]string `json:"member_colors,omitempty"`
 }
 
 type TeamUsagePostReq struct {

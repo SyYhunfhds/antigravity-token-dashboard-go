@@ -98,6 +98,7 @@ type Client struct {
 	supportsGroups bool
 	groupEpoch     int
 	sharedQuota    *aggregator.SharedQuotaState
+	peekMap        map[string]*peekEntry
 }
 
 // NewClientWithInjector creates the team usage Client via samber/do.
@@ -167,6 +168,7 @@ func NewClient(stateDir, baseURL, caPath string, disabled bool, log *glog.Logger
 			{"id": "default", "name": "家庭组 1"},
 			{"id": "group2", "name": "家庭组 2"},
 		},
+		peekMap: make(map[string]*peekEntry),
 	}
 	_ = c.ensureProfile(context.Background())
 	c.loadSharedQuota()
@@ -204,6 +206,7 @@ func (c *Client) Reconfigure(teamEnabled bool, baseURL, caPath string) {
 	defer c.mu.Unlock()
 	c.disabled = !teamEnabled
 	c.baseURL = baseURL
+	c.peekMap = make(map[string]*peekEntry)
 	c.httpClient = &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
@@ -403,6 +406,7 @@ func (c *Client) SetGroup(groupID string) (string, bool) {
 	c.lastSync = nil
 	c.status = "正在切换家庭组…"
 	c.sharedQuota = nil
+	c.peekMap = make(map[string]*peekEntry)
 	_ = os.Remove(filepath.Join(c.stateDir, SharedQuotaFile))
 	return groupID, true
 }

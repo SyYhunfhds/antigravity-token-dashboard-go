@@ -1,5 +1,6 @@
+import { Clock, RotateCcw } from 'lucide-react';
 import type { CurrencyMode, QuotaTrack, QuotasData } from '../types/telemetry';
-import { formatMoneyFixed, formatShortStamp } from '../lib/format';
+import { formatCompactNumber, formatMoneyFixed, formatShortStamp } from '../lib/format';
 
 interface QuotaCardsProps {
   quotas?: QuotasData;
@@ -18,12 +19,18 @@ interface PaceInfo {
   lastDay: boolean;
 }
 
+const MINUTES_PER_HOUR = 60;
+const MINUTES_PER_DAY = 1440;
+const PACE_EVEN_THRESHOLD_MIN = 4 * MINUTES_PER_HOUR;
+const PACE_STRONG_THRESHOLD_MIN = 12 * MINUTES_PER_HOUR;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 function quotaRemainingText(ms: number): string {
-  const minutes = Math.max(0, Math.ceil(ms / 60000));
-  const days = Math.floor(minutes / 1440);
-  const hours = Math.floor((minutes % 1440) / 60);
+  const minutes = Math.max(0, Math.ceil(ms / 60_000));
+  const days = Math.floor(minutes / MINUTES_PER_DAY);
+  const hours = Math.floor((minutes % MINUTES_PER_DAY) / MINUTES_PER_HOUR);
   if (days) return `剩余 ${days} 天 ${hours} 小时`;
-  return hours ? `剩余 ${hours} 小时 ${minutes % 60} 分钟` : `剩余 ${minutes} 分钟`;
+  return hours ? `剩余 ${hours} 小时 ${minutes % MINUTES_PER_HOUR} 分钟` : `剩余 ${minutes} 分钟`;
 }
 
 function computeQuotaPace(quota: QuotaTrack, now: number): PaceInfo | null {
@@ -36,7 +43,8 @@ function computeQuotaPace(quota: QuotaTrack, now: number): PaceInfo | null {
     cycle?.reset || quota.reset_time || quota.weekly_reset_utc || quota.cycle_end_utc || '',
   );
   const remaining =
-    quota.remaining_pct ?? (quota.used_pct != null && Number.isFinite(quota.used_pct) ? 100 - quota.used_pct : null);
+    quota.remaining_pct ??
+    (quota.used_pct != null && Number.isFinite(quota.used_pct) ? 100 - quota.used_pct : null);
   if (
     cycle?.known === false ||
     !(start <= now && now < end) ||
@@ -48,9 +56,8 @@ function computeQuotaPace(quota: QuotaTrack, now: number): PaceInfo | null {
     return null;
   }
   const elapsed = (100 * (now - start)) / (end - start);
-  const day = 24 * 60 * 60 * 1000;
-  const allowance = remaining * Math.min(1, day / (end - now));
-  return { start, end, remaining, elapsed, allowance, lastDay: end - now <= day };
+  const allowance = remaining * Math.min(1, DAY_MS / (end - now));
+  return { start, end, remaining, elapsed, allowance, lastDay: end - now <= DAY_MS };
 }
 
 function computeStatusBadge(
@@ -64,24 +71,24 @@ function computeStatusBadge(
   const delta = pace.elapsed - used;
   const points = Math.abs(delta);
   const ms = Math.round((points / 100) * (pace.end - pace.start));
-  const minutes = Math.floor(ms / 60000);
+  const minutes = Math.floor(ms / 60_000);
   const over = delta < 0;
   const label = over ? '超用' : '节余';
   const amount = cap ? ` · 约 ${formatMoneyFixed((cap * points) / 100, currency, gbpRate, 2)}` : '';
   const title = points < 0.005 ? '与均摊进度持平' : `${label} ${points.toFixed(2)} 个百分点${amount}`;
 
-  if (minutes < 4 * 60) {
+  if (minutes < PACE_EVEN_THRESHOLD_MIN) {
     return {
       text: '消耗正常',
       title,
       toneClass: 'bg-emerald-500/12 text-emerald-700 border-emerald-500/30 dark:text-emerald-300',
     };
   }
-  const days = Math.floor(minutes / 1440);
-  const hours = Math.floor(minutes / 60) % 24;
-  const rest = minutes % 60;
+  const days = Math.floor(minutes / MINUTES_PER_DAY);
+  const hours = Math.floor(minutes / MINUTES_PER_HOUR) % 24;
+  const rest = minutes % MINUTES_PER_HOUR;
   const duration = `${days ? `${days}天` : ''}${hours ? `${hours}小时` : ''}${rest ? `${rest}分` : ''}`;
-  const strong = minutes >= 12 * 60;
+  const strong = minutes >= PACE_STRONG_THRESHOLD_MIN;
   const toneClass = over
     ? strong
       ? 'bg-rose-500/15 text-rose-700 border-rose-500/35 dark:text-rose-300'
@@ -93,15 +100,24 @@ function computeStatusBadge(
   return { text: `${label} ${duration}`, title, toneClass };
 }
 
+function clampPct(value: number | null | undefined): number {
+  if (value == null || !Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, value));
+}
+
+function formatCompactUpper(value: number): string {
+  return formatCompactNumber(value).replace(/k$/, 'K');
+}
+
 function SingleQuotaCard({
-  provider,
+  heading,
   logo,
   quota,
   currency,
   gbpRate,
   now,
 }: {
-  provider: string;
+  heading: string;
   logo: string;
   quota: QuotaTrack;
   currency: CurrencyMode;
@@ -111,7 +127,8 @@ function SingleQuotaCard({
   const pace = computeQuotaPace(quota, now);
   const active = Boolean(pace && !pace.idle);
   const cap = quota.capacity_usd && quota.capacity_usd > 0 ? quota.capacity_usd : null;
-  const pctStr = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? `${v.toFixed(2)}%` : '—');
+  const pctStr = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? `${v.toFixed(1)}%` : '—');
+  const pctHero = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? `${v.toFixed(1)}%` : '—');
   const moneyForPct = (v: number | null | undefined) =>
     cap && v != null && Number.isFinite(v) ? formatMoneyFixed((cap * v) / 100, currency, gbpRate, 2) : '—';
 
@@ -123,42 +140,31 @@ function SingleQuotaCard({
   const used = pace ? 100 - pace.remaining : null;
   const statusBadge = computeStatusBadge(pace, used, cap, currency, gbpRate);
 
-  const hint = pace?.lastDay ? '重置前可用' : '未来 24 小时建议用量';
-  const balanceTitle = active && pace
-    ? `${hint} ${pctStr(pace.allowance)}${cap ? ` · 约 ${moneyForPct(pace.allowance)}` : ''}`
-    : '';
+  const mineClamped = clampPct(mine);
+  const usedClamped = clampPct(used);
+  const sharedExtraPct = Math.max(0, usedClamped - mineClamped);
 
-  const rows = [
-    {
-      label: '本机',
-      value: mine,
-      amount: pace ? formatMoneyFixed(burn ?? null, currency, gbpRate, 2) : '—',
-      fillClass: 'bg-emerald-500',
-      showMarker: false,
-    },
-    {
-      label: '共计',
-      value: used,
-      amount: moneyForPct(used),
-      fillClass: 'bg-blue-600 dark:bg-sky-400',
-      showMarker: true,
-    },
-    {
-      label: '预估',
-      value: pace?.elapsed ?? null,
-      amount: moneyForPct(pace?.elapsed),
-      fillClass: 'bg-slate-400 dark:bg-slate-500',
-      showMarker: false,
-    },
-  ];
+  const localTokens =
+    quota.total_processed_tokens ??
+    ((quota.total_input_tokens ?? 0) + (quota.total_output_tokens ?? 0));
+  const localTokensText = localTokens > 0 ? `${formatCompactUpper(localTokens)} Token` : '';
+
+  const hint = pace?.lastDay ? '重置前可用' : '未来 24 小时建议用量';
+  const remainingTooltip =
+    active && pace
+      ? `${hint} ${pctStr(pace.allowance)}${cap ? ` · 约 ${moneyForPct(pace.allowance)}` : ''}`
+      : '';
+
+  const mineMoney = pace ? formatMoneyFixed(burn ?? null, currency, gbpRate, 2) : '—';
+  const totalMoney = moneyForPct(used);
 
   return (
-    <div className="dash-card flex flex-col gap-3.5 p-5 shadow-xs">
+    <div className="dash-card flex flex-col gap-3 p-5 shadow-xs">
+      {/* Header */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+        <div className="flex items-center gap-2 text-xs font-bold tracking-wider uppercase text-slate-700 dark:text-slate-200">
           <img src={`./assets/logos/${logo}.svg`} width={18} height={18} alt="" className="shrink-0" />
-          <span>{provider}</span>
-          <span className="font-normal text-slate-500 dark:text-slate-400">本周期</span>
+          <span>{heading}</span>
         </div>
         {statusBadge && (
           <span
@@ -170,64 +176,100 @@ function SingleQuotaCard({
         )}
       </div>
 
-      <div className="flex items-baseline gap-2" title={balanceTitle}>
-        <strong className="font-mono-num text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-          {pctStr(pace?.remaining)}
-        </strong>
-        <span className="text-sm text-slate-500 dark:text-slate-400">剩余</span>
-        {cap && pace && (
-          <span className="font-mono-num ml-1 text-sm font-medium text-slate-600 dark:text-slate-300">
-            ≈ {moneyForPct(pace.remaining)}
+      {/* Hero Dual-Percentage Row */}
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div className="font-mono-num flex items-baseline gap-1.5">
+          <span
+            title="本机已用占比"
+            className="text-3xl font-bold tracking-tight text-emerald-600 dark:text-emerald-400"
+          >
+            {pctHero(mine)}
           </span>
+          <span className="text-xl font-medium text-slate-400 dark:text-slate-500">/</span>
+          <span
+            title="账号 / 全组共计已用占比"
+            className="text-3xl font-bold tracking-tight text-violet-600 dark:text-violet-400"
+          >
+            {pctHero(used)}
+          </span>
+        </div>
+        <div
+          title={remainingTooltip}
+          className="font-mono-num text-xs font-medium text-slate-500 dark:text-slate-400"
+        >
+          剩余 <span className="font-semibold text-slate-700 dark:text-slate-200">{pctStr(pace?.remaining)}</span>
+        </div>
+      </div>
+
+      {/* Single Dual-Color Segmented Progress Bar */}
+      <div
+        className="relative h-2.5 w-full overflow-visible rounded-full bg-slate-200 dark:bg-slate-800"
+        role="progressbar"
+        aria-label={`${heading} 本机与共计已用比例`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={used != null ? Number(used.toFixed(2)) : undefined}
+      >
+        <div className="flex h-full w-full overflow-hidden rounded-full">
+          <div
+            className="h-full bg-emerald-500 transition-all duration-300"
+            style={{ width: `${mineClamped}%` }}
+            title={`本机 ${pctStr(mine)}`}
+          />
+          <div
+            className="h-full bg-violet-500 transition-all duration-300"
+            style={{ width: `${sharedExtraPct}%` }}
+            title={`其余共享用量 ${pctStr(sharedExtraPct)}`}
+          />
+        </div>
+        {active && pace && (
+          <span
+            aria-hidden="true"
+            title={`预估时间进度 ${pace.elapsed.toFixed(1)}%`}
+            className="absolute -top-0.5 h-3.5 w-0.5 rounded-full bg-amber-500 shadow-xs dark:bg-amber-400"
+            style={{ left: `${clampPct(pace.elapsed)}%` }}
+          />
         )}
       </div>
 
-      <div className="flex flex-col gap-2.5">
-        {rows.map((row) => (
-          <div key={row.label} className="flex flex-col gap-1">
-            <div className="flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2">
-                <span className="w-8 font-medium text-slate-600 dark:text-slate-400">{row.label}</span>
-                <b className="font-mono-num font-semibold text-slate-800 dark:text-slate-200">{pctStr(row.value)}</b>
-              </div>
-              <span className="font-mono-num text-slate-500 dark:text-slate-400">{row.amount}</span>
-            </div>
-            <div
-              className="relative h-2 w-full overflow-visible rounded-full bg-slate-200 dark:bg-slate-800"
-              role="progressbar"
-              aria-label={`${provider} ${row.label}已用比例`}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={row.value != null ? Number(row.value.toFixed(2)) : undefined}
-            >
-              <div
-                className={`h-full rounded-full transition-all duration-300 ${row.fillClass}`}
-                style={{ width: `${Math.min(100, Math.max(0, row.value ?? 0))}%` }}
-              />
-              {row.showMarker && active && pace && (
-                <span
-                  aria-hidden="true"
-                  title={`当前周期时间进度 ${pace.elapsed.toFixed(1)}%`}
-                  className="absolute -top-0.5 h-3 w-0.5 rounded-full bg-amber-500 dark:bg-amber-400"
-                  style={{ left: `${Math.min(100, Math.max(0, pace.elapsed))}%` }}
-                />
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
+      {/* Clean 4-Row Breakdown Below Bar */}
+      <div className="mt-0.5 flex flex-col gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+        <div className="flex items-center gap-2">
+          <Clock className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <span className="font-mono-num">
+            {active && pace
+              ? `起始 ${formatShortStamp(pace.start)}`
+              : pace?.idle
+                ? '本周期尚未开始'
+                : '等待账号额度同步'}
+          </span>
+        </div>
 
-      <div className="mt-0.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-        <span className="font-mono-num">
-          {active && pace
-            ? `${formatShortStamp(pace.start)} → ${formatShortStamp(pace.end)}`
-            : pace?.idle
-              ? '本周期尚未开始'
-              : '等待账号额度同步'}
-        </span>
-        <span className="font-medium text-slate-700 dark:text-slate-300">
-          {active && pace ? quotaRemainingText(pace.end - now) : ''}
-        </span>
+        <div className="flex items-center gap-2">
+          <RotateCcw className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <span className="font-mono-num">
+            {active && pace
+              ? `重置 ${formatShortStamp(pace.end)} • ${quotaRemainingText(pace.end - now)}`
+              : '重置 —'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
+          <span className="font-mono-num truncate">
+            本机 <strong className="font-semibold text-slate-800 dark:text-slate-200">{pctStr(mine)}</strong> ·{' '}
+            {mineMoney}
+            {localTokensText ? ` · ${localTokensText}` : ''}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-violet-500" aria-hidden="true" />
+          <span className="font-mono-num truncate">
+            共计 <strong className="font-semibold text-slate-800 dark:text-slate-200">{pctStr(used)}</strong> ·{' '}
+            {totalMoney}
+          </span>
+        </div>
       </div>
     </div>
   );
@@ -240,7 +282,7 @@ export function QuotaCards({ quotas, currency, gbpRate, now }: QuotaCardsProps) 
   return (
     <section aria-label="账号整体配额状态" className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <SingleQuotaCard
-        provider="Gemini"
+        heading="GEMINI • 本周"
         logo="gemini"
         quota={geminiQuota}
         currency={currency}
@@ -248,7 +290,7 @@ export function QuotaCards({ quotas, currency, gbpRate, now }: QuotaCardsProps) 
         now={now}
       />
       <SingleQuotaCard
-        provider="Claude & GPT"
+        heading="CLAUDE & GPT • 本周"
         logo="claude"
         quota={claudeQuota}
         currency={currency}

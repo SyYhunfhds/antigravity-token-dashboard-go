@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Calendar, ChevronDown } from 'lucide-react';
-import type { OverviewRangePreset } from '../types/telemetry';
+import { ArrowRight, Calendar, ChevronDown, GripVertical, Star } from 'lucide-react';
+import type { OverviewRangePreset, PinnedRangePreset } from '../types/telemetry';
 import { formatLocalDate } from '../lib/format';
 
-interface DatePresetDef {
+export const DND_PRESET_MIME = 'application/x-antigravity-preset';
+export const DND_REORDER_MIME = 'application/x-antigravity-pinned-reorder';
+
+export interface DatePresetDef {
   label: string;
-  value: Exclude<OverviewRangePreset, 'custom'>;
+  value: PinnedRangePreset;
+  defaultGrain: 'hour' | 'day';
   getRange: () => { start: string; end: string };
 }
 
@@ -16,10 +20,11 @@ const tomorrowStr = () => {
   return formatLocalDate(d.getTime());
 };
 
-const PRESETS: DatePresetDef[] = [
+export const OVERVIEW_DATE_PRESETS: readonly DatePresetDef[] = [
   {
     label: '今天',
     value: 'today',
+    defaultGrain: 'hour',
     getRange: () => {
       const t = todayStr();
       return { start: t, end: t };
@@ -28,6 +33,7 @@ const PRESETS: DatePresetDef[] = [
   {
     label: '昨天',
     value: 'yesterday',
+    defaultGrain: 'hour',
     getRange: () => {
       const d = new Date();
       d.setDate(d.getDate() - 1);
@@ -38,6 +44,7 @@ const PRESETS: DatePresetDef[] = [
   {
     label: '近 24 小时',
     value: 'last24Hours',
+    defaultGrain: 'hour',
     getRange: () => ({
       start: formatLocalDate(Date.now() - 86_400_000),
       end: todayStr(),
@@ -46,6 +53,7 @@ const PRESETS: DatePresetDef[] = [
   {
     label: '近 7 天',
     value: '7days',
+    defaultGrain: 'day',
     getRange: () => {
       const d = new Date();
       d.setDate(d.getDate() - 6);
@@ -55,6 +63,7 @@ const PRESETS: DatePresetDef[] = [
   {
     label: '近 14 天',
     value: '14days',
+    defaultGrain: 'day',
     getRange: () => {
       const d = new Date();
       d.setDate(d.getDate() - 13);
@@ -64,6 +73,7 @@ const PRESETS: DatePresetDef[] = [
   {
     label: '近 30 天',
     value: '30days',
+    defaultGrain: 'day',
     getRange: () => {
       const d = new Date();
       d.setDate(d.getDate() - 29);
@@ -73,6 +83,7 @@ const PRESETS: DatePresetDef[] = [
   {
     label: '本月',
     value: 'thisMonth',
+    defaultGrain: 'day',
     getRange: () => {
       const now = new Date();
       return {
@@ -84,6 +95,7 @@ const PRESETS: DatePresetDef[] = [
   {
     label: '上月',
     value: 'lastMonth',
+    defaultGrain: 'day',
     getRange: () => {
       const now = new Date();
       return {
@@ -95,6 +107,7 @@ const PRESETS: DatePresetDef[] = [
   {
     label: '本周期',
     value: 'cycle',
+    defaultGrain: 'day',
     getRange: () => ({ start: todayStr(), end: todayStr() }),
   },
 ];
@@ -103,10 +116,23 @@ interface DateRangePickerProps {
   startDate: string;
   endDate: string;
   preset: OverviewRangePreset;
+  pinnedRanges: readonly PinnedRangePreset[];
+  onTogglePin: (preset: PinnedRangePreset) => void;
+  onDragPresetStart?: (preset: PinnedRangePreset) => void;
+  onDragPresetEnd?: () => void;
   onChange: (next: { startDate: string; endDate: string; preset: OverviewRangePreset }) => void;
 }
 
-export function DateRangePicker({ startDate, endDate, preset, onChange }: DateRangePickerProps) {
+export function DateRangePicker({
+  startDate,
+  endDate,
+  preset,
+  pinnedRanges,
+  onTogglePin,
+  onDragPresetStart,
+  onDragPresetEnd,
+  onChange,
+}: DateRangePickerProps) {
   const [open, setOpen] = useState(false);
   const [draftStart, setDraftStart] = useState(startDate);
   const [draftEnd, setDraftEnd] = useState(endDate);
@@ -142,7 +168,7 @@ export function DateRangePicker({ startDate, endDate, preset, onChange }: DateRa
 
   const displayLabel = (() => {
     if (preset !== 'custom') {
-      const found = PRESETS.find((p) => p.value === preset);
+      const found = OVERVIEW_DATE_PRESETS.find((p) => p.value === preset);
       if (found) return found.label;
     }
     if (startDate && endDate) {
@@ -192,29 +218,62 @@ export function DateRangePicker({ startDate, endDate, preset, onChange }: DateRa
 
       {open && (
         <div className="absolute left-0 z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900">
+          <div className="flex items-center justify-between border-b border-slate-100 px-3 py-1.5 text-[11px] text-slate-400 dark:border-slate-800">
+            <span>常用预设</span>
+            <span>点星标或拖拽置顶</span>
+          </div>
           <div className="grid grid-cols-2 gap-1 p-2">
-            {PRESETS.map((p) => {
+            {OVERVIEW_DATE_PRESETS.map((p) => {
               const active = draftPreset === p.value;
+              const isPinned = pinnedRanges.includes(p.value);
               return (
-                <button
+                <div
                   key={p.value}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => {
-                    const r = p.getRange();
-                    setDraftStart(r.start);
-                    setDraftEnd(r.end);
-                    setDraftPreset(p.value);
-                    setError('');
+                  draggable
+                  onDragStart={(e) => {
+                    e.dataTransfer.setData(DND_PRESET_MIME, p.value);
+                    e.dataTransfer.effectAllowed = 'copy';
+                    onDragPresetStart?.(p.value);
                   }}
-                  className={`cursor-pointer rounded-md px-3 py-1.5 text-left text-xs font-medium transition-colors ${
+                  onDragEnd={() => onDragPresetEnd?.()}
+                  className={`group flex items-center justify-between rounded-md pr-1 text-xs font-medium transition-colors ${
                     active
                       ? 'bg-blue-50 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'
                       : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
                   }`}
                 >
-                  {p.label}
-                </button>
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      const r = p.getRange();
+                      setDraftStart(r.start);
+                      setDraftEnd(r.end);
+                      setDraftPreset(p.value);
+                      setError('');
+                    }}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 py-1.5 pl-1.5 text-left"
+                  >
+                    <GripVertical className="h-3 w-3 shrink-0 cursor-grab text-slate-300 group-hover:text-slate-400 dark:text-slate-600 dark:group-hover:text-slate-400" />
+                    <span className="truncate">{p.label}</span>
+                  </button>
+                  <button
+                    type="button"
+                    title={isPinned ? '取消收藏置顶' : '收藏到快捷栏'}
+                    aria-label={isPinned ? `取消收藏 ${p.label}` : `收藏 ${p.label}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTogglePin(p.value);
+                    }}
+                    className={`cursor-pointer rounded p-1 transition-colors ${
+                      isPinned
+                        ? 'text-amber-500 hover:bg-amber-500/10'
+                        : 'text-slate-300 hover:text-amber-500 dark:text-slate-600 dark:hover:text-amber-400'
+                    }`}
+                  >
+                    <Star className={`h-3.5 w-3.5 ${isPinned ? 'fill-current' : ''}`} />
+                  </button>
+                </div>
               );
             })}
           </div>

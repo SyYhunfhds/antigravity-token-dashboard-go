@@ -15,6 +15,8 @@ export type OverviewRangePreset =
   | 'cycle'
   | 'custom';
 
+export type PinnedRangePreset = Exclude<OverviewRangePreset, 'custom'>;
+
 export type UsageRangePreset = 'all' | 'cycle' | '24h' | 'today' | '7d' | 'custom';
 export type HierarchyFilter = 'all' | 'main_only' | 'subagents_only';
 
@@ -38,6 +40,9 @@ export interface QuotaTrack {
   used_pct?: number | null;
   capacity_usd?: number;
   quota_burn_usd?: number;
+  total_processed_tokens?: number;
+  total_input_tokens?: number;
+  total_output_tokens?: number;
 }
 
 export interface QuotasData {
@@ -265,6 +270,8 @@ export interface TeamUsagePayload {
   member: string;
   color?: string | null;
   group?: string;
+  own_group?: string;
+  is_peeking?: boolean;
   groups?: TeamGroupOption[] | null;
   revision?: string;
   status?: string;

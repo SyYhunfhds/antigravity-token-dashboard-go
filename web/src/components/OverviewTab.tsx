@@ -1,10 +1,11 @@
-import { useMemo } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Eye, Home, RefreshCw, X } from 'lucide-react';
 import type {
   CurrencyMode,
   OverviewGrain,
   OverviewRangePreset,
   OverviewScope,
+  PinnedRangePreset,
   TeamUsagePayload,
   TelemetryData,
   TurnsStore,
@@ -20,7 +21,12 @@ import {
 import { formatLocalDate, formatNumber } from '../lib/format';
 import { isOneOf, PREF_PREFIX, usePersistedState } from '../lib/storage';
 import { QuotaCards } from './QuotaCards';
-import { DateRangePicker } from './DateRangePicker';
+import {
+  DateRangePicker,
+  DND_PRESET_MIME,
+  DND_REORDER_MIME,
+  OVERVIEW_DATE_PRESETS,
+} from './DateRangePicker';
 import { ModelDistributionChart } from './ModelDistributionChart';
 import { TokenUsageTrend } from './TokenUsageTrend';
 import { WorkspaceUsageTrend } from './WorkspaceUsageTrend';
@@ -34,6 +40,8 @@ interface OverviewTabProps {
   teamEnabled: boolean;
   scope: OverviewScope;
   onScopeChange: (scope: OverviewScope) => void;
+  peekGroup: string;
+  onPeekGroupChange: (groupId: string) => void;
   dark: boolean;
   currency: CurrencyMode;
   gbpRate: number;
@@ -57,13 +65,31 @@ const VALID_RANGES = [
   'custom',
 ] as const;
 
+const VALID_PINNED = [
+  'today',
+  'yesterday',
+  'last24Hours',
+  '7days',
+  '14days',
+  '30days',
+  'thisMonth',
+  'lastMonth',
+  'cycle',
+] as const;
+
+const DEFAULT_PINNED_RANGES: readonly PinnedRangePreset[] = ['today', 'cycle'];
+
 const isOverviewRange = isOneOf(VALID_RANGES);
+const isPinnedPreset = isOneOf(VALID_PINNED);
 const isOverviewGrain = isOneOf(['hour', 'day'] as const);
 const isCustomDatePair = (v: unknown): v is { start: string; end: string } =>
   typeof v === 'object' &&
   v !== null &&
   typeof (v as { start?: unknown }).start === 'string' &&
   typeof (v as { end?: unknown }).end === 'string';
+
+const isPinnedRangeList = (v: unknown): v is PinnedRangePreset[] =>
+  Array.isArray(v) && v.every((item) => isPinnedPreset(item));
 
 export function OverviewTab({
   data,
@@ -74,6 +100,8 @@ export function OverviewTab({
   teamEnabled,
   scope,
   onScopeChange,
+  peekGroup,
+  onPeekGroupChange,
   dark,
   currency,
   gbpRate,
@@ -101,6 +129,41 @@ export function OverviewTab({
     'hour',
     isOverviewGrain,
   );
+  const [pinnedRanges, setPinnedRanges] = usePersistedState<PinnedRangePreset[]>(
+    `${PREF_PREFIX}pinned_ranges`,
+    () => [...DEFAULT_PINNED_RANGES],
+    isPinnedRangeList,
+  );
+  const [draggingPreset, setDraggingPreset] = useState<PinnedRangePreset | null>(null);
+  const [dropActive, setDropActive] = useState(false);
+
+  const togglePin = (preset: PinnedRangePreset) => {
+    setPinnedRanges((prev) =>
+      prev.includes(preset) ? prev.filter((item) => item !== preset) : [...prev, preset],
+    );
+  };
+
+  const selectPinnedRange = (preset: PinnedRangePreset) => {
+    const def = OVERVIEW_DATE_PRESETS.find((p) => p.value === preset);
+    if (!def) return;
+    const nextRange = def.getRange();
+    setRange(preset);
+    setCustomDates(nextRange);
+    setGrain(def.defaultGrain);
+  };
+
+  const reorderPinned = (source: PinnedRangePreset, target: PinnedRangePreset) => {
+    if (source === target) return;
+    setPinnedRanges((prev) => {
+      const fromIdx = prev.indexOf(source);
+      const toIdx = prev.indexOf(target);
+      if (fromIdx < 0 || toIdx < 0) return prev;
+      const next = [...prev];
+      next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, source);
+      return next;
+    });
+  };
 
   const computed = useMemo(() => {
     const win = overviewWindowBounds(range, now, data, customDates);
@@ -217,6 +280,10 @@ export function OverviewTab({
   }, [range, customDates, grain, scope, now, data, turnsStore, turnsLoading, turnsError, teamUsage, teamEnabled]);
 
   const family = scope === 'family';
+  const teamGroups = teamUsage?.groups ?? [];
+  const ownGroup = teamUsage?.own_group || teamUsage?.group || teamGroups[0]?.id || '';
+  const activeViewedGroup = peekGroup || teamUsage?.group || ownGroup;
+  const isPeeking = Boolean(teamUsage?.is_peeking) || (Boolean(peekGroup) && Boolean(ownGroup) && peekGroup !== ownGroup);
 
   return (
     <div className="space-y-5">
@@ -224,12 +291,19 @@ export function OverviewTab({
 
       <div className="dash-card p-4">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">时间范围:</span>
             <DateRangePicker
               startDate={computed.startDateStr}
               endDate={computed.endDateStr}
               preset={range}
+              pinnedRanges={pinnedRanges}
+              onTogglePin={togglePin}
+              onDragPresetStart={(p) => setDraggingPreset(p)}
+              onDragPresetEnd={() => {
+                setDraggingPreset(null);
+                setDropActive(false);
+              }}
               onChange={({ startDate, endDate, preset }) => {
                 setRange(preset);
                 setCustomDates({ start: startDate, end: endDate });
@@ -237,6 +311,98 @@ export function OverviewTab({
                 setGrain(preset === 'cycle' || days > 1 ? 'day' : 'hour');
               }}
             />
+
+            {/* Pinned Quick Ranges Bar */}
+            <div
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes(DND_PRESET_MIME)) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                  setDropActive(true);
+                }
+              }}
+              onDragLeave={() => setDropActive(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDropActive(false);
+                setDraggingPreset(null);
+                const raw = e.dataTransfer.getData(DND_PRESET_MIME);
+                if (isPinnedPreset(raw)) {
+                  setPinnedRanges((prev) => (prev.includes(raw) ? prev : [...prev, raw]));
+                }
+              }}
+              className={`flex min-h-8 flex-wrap items-center gap-1.5 rounded-lg px-1.5 py-0.5 transition-all ${
+                draggingPreset || dropActive
+                  ? 'border border-dashed border-blue-500 bg-blue-500/8 dark:border-sky-400 dark:bg-sky-500/10'
+                  : 'border border-transparent'
+              }`}
+              aria-label="收藏的时间范围快捷栏"
+            >
+              {pinnedRanges.map((presetKey) => {
+                const def = OVERVIEW_DATE_PRESETS.find((p) => p.value === presetKey);
+                if (!def) return null;
+                const active = range === presetKey;
+                return (
+                  <div
+                    key={presetKey}
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData(DND_REORDER_MIME, presetKey);
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragOver={(e) => {
+                      if (e.dataTransfer.types.includes(DND_REORDER_MIME)) {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const src = e.dataTransfer.getData(DND_REORDER_MIME);
+                      if (isPinnedPreset(src)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        reorderPinned(src, presetKey);
+                      }
+                    }}
+                    className={`group inline-flex items-center rounded-md border text-xs font-medium transition-colors ${
+                      active
+                        ? 'border-blue-600 bg-blue-600 text-white shadow-2xs dark:border-sky-500 dark:bg-sky-500/25 dark:text-sky-200'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => selectPinnedRange(presetKey)}
+                      className="cursor-pointer py-1 pl-2.5 pr-1.5"
+                    >
+                      {def.label}
+                    </button>
+                    <button
+                      type="button"
+                      title={`取消收藏 ${def.label}`}
+                      aria-label={`取消收藏 ${def.label}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePin(presetKey);
+                      }}
+                      className={`mr-1 cursor-pointer rounded p-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 ${
+                        active
+                          ? 'hover:bg-white/20 text-white dark:text-sky-200'
+                          : 'hover:bg-slate-200 text-slate-400 hover:text-slate-700 dark:hover:bg-slate-600 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+
+              {(draggingPreset || dropActive) && (
+                <span className="px-1.5 text-[11px] font-medium text-blue-600 dark:text-sky-300">
+                  拖到此处收藏
+                </span>
+              )}
+            </div>
           </div>
 
           <button
@@ -310,6 +476,54 @@ export function OverviewTab({
             </div>
           </div>
         </div>
+
+        {/* Family Group Read-Only Quick Peek Strip */}
+        {family && teamGroups.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[var(--border-hairline)] pt-3">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">查看家庭组:</span>
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="快捷切换家庭组">
+              {teamGroups.map((g) => {
+                const isOwn = g.id === ownGroup;
+                const isActive = g.id === activeViewedGroup;
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    onClick={() => onPeekGroupChange(isOwn ? '' : g.id)}
+                    title={isOwn ? `${g.name}（我的上报归属组）` : `只读查看 ${g.name}（不改变上报归属）`}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                      isActive
+                        ? isOwn
+                          ? 'border-blue-600 bg-blue-600 text-white shadow-2xs dark:border-sky-500 dark:bg-sky-500/25 dark:text-sky-200'
+                          : 'border-amber-500 bg-amber-500/15 text-amber-800 shadow-2xs dark:border-amber-400/60 dark:text-amber-200'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {isOwn && <Home className="h-3 w-3 shrink-0" />}
+                    <span>{g.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {isPeeking && (
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/12 px-2.5 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                  <Eye className="h-3.5 w-3.5" />
+                  只读偷窥中 · 不上报
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onPeekGroupChange('')}
+                  className="cursor-pointer rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  回到我的组
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {computed.cycleDescription && (
           <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">{computed.cycleDescription}</p>

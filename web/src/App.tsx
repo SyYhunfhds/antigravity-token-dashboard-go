@@ -54,7 +54,7 @@ import {
   type UsageFilterValues,
 } from './lib/usage';
 import { normalizeHexColor } from './lib/format';
-import { isBoolean, isOneOf, PREF_PREFIX, readStored, usePersistedState, writeStored } from './lib/storage';
+import { isBoolean, isOneOf, isString, PREF_PREFIX, readStored, usePersistedState, writeStored } from './lib/storage';
 import { OverviewTab } from './components/OverviewTab';
 import { UsageTab } from './components/UsageTab';
 import { CallsTab } from './components/CallsTab';
@@ -184,6 +184,11 @@ export function App() {
     `${PREF_PREFIX}overview_scope`,
     'personal',
     isOverviewScope,
+  );
+  const [peekGroup, setPeekGroup] = usePersistedState<string>(
+    `${PREF_PREFIX}peek_group`,
+    '',
+    isString,
   );
   const [usageFilters, setUsageFilters] = useState<UsageFilterValues>(() => {
     const saved = readStored<PersistedUsageFilters>(
@@ -318,34 +323,47 @@ export function App() {
     }
   }, []);
 
-  const refreshTeamUsage = useCallback(async () => {
-    if (!teamEnabled || stopped) return;
-    try {
-      const res = await getTeamUsage(teamRevRef.current);
-      if (res.status === 304) return;
-      if (res.status === 404) {
-        setTeamEnabled(false);
-        return;
+  const refreshTeamUsage = useCallback(
+    async (overrideGroup?: string) => {
+      if (!teamEnabled || stopped) return;
+      const targetGroup = overrideGroup !== undefined ? overrideGroup : peekGroup;
+      try {
+        const res = await getTeamUsage(teamRevRef.current, targetGroup || undefined);
+        if (res.status === 304) return;
+        if (res.status === 404) {
+          setTeamEnabled(false);
+          return;
+        }
+        if (res.data) {
+          teamRevRef.current = res.data.revision;
+          setTeamUsage((prev) => {
+            const hasSnap = Array.isArray(res.data!.rows) || Array.isArray(res.data!.hourly);
+            return {
+              ...prev,
+              ...res.data!,
+              hourly: hasSnap ? res.data!.hourly : prev?.hourly,
+              rows: hasSnap ? res.data!.rows : prev?.rows,
+              cycle_splits: hasSnap ? res.data!.cycle_splits : prev?.cycle_splits,
+              member_colors: hasSnap ? res.data!.member_colors : prev?.member_colors,
+              groups: res.data!.groups ?? prev?.groups ?? null,
+            };
+          });
+        }
+      } catch {
+        setTeamUsage((prev) => (prev ? { ...prev, status: '本机后台连接失败，显示上次同步的数据' } : prev));
       }
-      if (res.data) {
-        teamRevRef.current = res.data.revision;
-        setTeamUsage((prev) => {
-          const hasSnap = Array.isArray(res.data!.rows) || Array.isArray(res.data!.hourly);
-          return {
-            ...prev,
-            ...res.data!,
-            hourly: hasSnap ? res.data!.hourly : prev?.hourly,
-            rows: hasSnap ? res.data!.rows : prev?.rows,
-            cycle_splits: hasSnap ? res.data!.cycle_splits : prev?.cycle_splits,
-            member_colors: hasSnap ? res.data!.member_colors : prev?.member_colors,
-            groups: res.data!.groups ?? prev?.groups ?? null,
-          };
-        });
-      }
-    } catch {
-      setTeamUsage((prev) => (prev ? { ...prev, status: '本机后台连接失败，显示上次同步的数据' } : prev));
-    }
-  }, [teamEnabled, stopped]);
+    },
+    [teamEnabled, stopped, peekGroup],
+  );
+
+  const handlePeekGroupChange = useCallback(
+    (nextGroup: string) => {
+      setPeekGroup(nextGroup);
+      teamRevRef.current = undefined;
+      void refreshTeamUsage(nextGroup);
+    },
+    [setPeekGroup, refreshTeamUsage],
+  );
 
   // Initial load
   useEffect(() => {
@@ -449,11 +467,12 @@ export function App() {
     setTeamGroupStatus(`正在切换到 ${groupName}…`);
     try {
       const updated = await postTeamUsage({ group: groupId });
-      teamRevRef.current = updated.revision;
-      setTeamUsage((prev) => ({ ...prev, ...updated }));
+      setPeekGroup('');
+      teamRevRef.current = undefined;
+      setTeamUsage((prev) => ({ ...prev, ...updated, own_group: groupId, is_peeking: false }));
       setTeamGroupStatus(`已切换到 ${groupName}`);
       setTimeout(() => {
-        void refreshTeamUsage();
+        void refreshTeamUsage('');
         void loadFullTelemetry();
       }, 800);
     } catch {
@@ -800,11 +819,11 @@ export function App() {
                     {teamUsage?.groups && teamUsage.groups.length >= 2 && (
                       <div className="space-y-1.5 border-b border-[var(--border-hairline)] pb-2.5">
                         <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                          家庭组
+                          我的上报归属组
                         </div>
-                        <div role="radiogroup" aria-label="选择家庭组" className="space-y-1">
+                        <div role="radiogroup" aria-label="选择我的上报归属组" className="space-y-1">
                           {teamUsage.groups.map((g) => {
-                            const active = (teamUsage.group || teamUsage.groups![0].id) === g.id;
+                            const active = (teamUsage.own_group || teamUsage.group || teamUsage.groups![0].id) === g.id;
                             return (
                               <button
                                 key={g.id}
@@ -917,6 +936,8 @@ export function App() {
                   setOverviewScope(next);
                   if (next === 'family') void refreshTeamUsage();
                 }}
+                peekGroup={peekGroup}
+                onPeekGroupChange={handlePeekGroupChange}
                 dark={theme === 'dark'}
                 currency={currency}
                 gbpRate={gbpRate}
