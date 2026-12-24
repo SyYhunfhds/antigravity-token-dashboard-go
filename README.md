@@ -1,0 +1,116 @@
+# Antigravity 额度计费扩展看板 (GoFrame v2 + React 单文件版)
+
+基于 **GoFrame v2**（`gf build` / `gcfg` / `gdb` / `glog` / `gf gen dao` / `gf gen ctrl`）+ **`samber/do/v2`** + **`creasty/defaults`** + **React 19 + Tailwind CSS v4** + **`//go:embed`** 构建的单文件离线看板。支持 **Windows / macOS / Linux** 六平台，前端 SPA、模型目录、定价配置与自签 CA 全部编译进可执行文件，开箱即用，无需安装 Python 或 Node.js。
+
+## 快速启动
+
+### Windows（无黑框 + 系统托盘）
+双击 `open_dashboard_go.bat` 即可自动选择 `windows_amd64` / `windows_386` 可执行文件静默启动（`-H=windowsgui` 无控制台窗口），自动打开浏览器访问 `http://127.0.0.1:18765/index.html`，并在系统托盘驻留图标。
+
+右键托盘图标提供：
+- **监听地址: `http://127.0.0.1:<port>`**（点击直接复制到剪贴板）
+- **打开 Web 页面**（打开看板主页）
+- **设置**（直达 Web 设置页 `/index.html#/settings`）
+- **立即同步**（立即触发一次本地数据采集）
+- **退出**（优雅停止 HTTP 服务、同步调度器与托盘进程）
+
+### macOS（Apple Silicon `arm64` & Intel `amd64`）
+1. 在 Finder 中双击 `open_dashboard_go.command`（或在终端运行 `chmod +x open_dashboard_go.command && ./open_dashboard_go.command`），脚本会自动识别 M 系列 / Intel 架构并后台启动看板。
+2. **Gatekeeper 提示处理**：首次运行如提示「无法验证开发者」，请右键点击 `open_dashboard_go.command` 选择「打开」，或在解压目录执行：
+   ```bash
+   xattr -dr com.apple.quarantine .
+   ```
+3. **从旧版 Python LaunchAgent 迁移**：若之前安装过 Python 版开机自启，建议先卸载旧服务以释放默认端口 `18765`：
+   ```bash
+   launchctl unload ~/Library/LaunchAgents/com.antigravity.token-dashboard.plist
+   ```
+4. **启用 macOS 原生顶部状态栏托盘图标（可选）**：
+   - Windows 跨平台交叉编译的 macOS 二进制采用纯 Go（`CGO_ENABLED=0`），已完整包含 Web UI、设置热重载、家庭组同步与 LaunchAgent 开机自启，但不包含原生 Cocoa 菜单栏图标。
+   - 如需在 Mac 顶部菜单栏显示原生托盘图标，在 Mac 源码目录执行 `./build_mac.sh` 即可自动使用 `CGO_ENABLED=1` 编译启用 Cocoa 状态栏托盘（内置 44x44 Retina 模板图标，自动适配浅色/深色菜单栏）。
+
+### Linux
+在终端执行：
+```bash
+chmod +x open_dashboard_go.sh
+./open_dashboard_go.sh
+```
+脚本会自动识别 `linux_amd64` / `linux_386` 架构并在后台启动看板。
+
+## 配置文件说明（遵循 GoFrame v2 `gcfg` 官方规范）
+
+本程序**完全支持零配置启动**，并且**不使用环境变量配置**：
+- 未放置任何 `config.yaml` 时，程序会自动通过 `creasty/defaults` 加载内置默认值正常启动，不会报错或输出告警。
+- 如需自定义参数，可直接通过 Web 页面「设置」保存，或复制模板文件 `manifest/config/config.example.yaml` 到以下任意 GoFrame v2 官方 `gcfg` 默认搜索路径：
+  1. `./config.yaml`（程序当前工作目录）
+  2. `./manifest/config/config.yaml`
+  3. `./config/config.yaml`
+- 也可使用 GoFrame 官方命令行参数指定配置文件名或目录：
+  ```bash
+  # 指定配置文件名
+  antigravity-dashboard --gf.gcfg.file=my-dashboard.yaml
+  # 指定配置目录
+  antigravity-dashboard --gf.gcfg.path=/path/to/configs
+  ```
+- **优先级**：显式传入的 CLI 参数（如 `--port`、`--interval`） > YAML 配置文件 > `creasty/defaults` 内置默认值。
+- 在 Web 设置页保存配置后，**日志配置、同步周期、数据目录、家庭组 URL/CA 证书均会立即热重载**；仅修改 `server.port` 需重启生效。
+
+### 完整 `config.yaml` 示例
+
+```yaml
+dashboard:
+  server:
+    port: 18765                # 本地回环监听端口 (1-65535)，修改后需重启生效
+    interval_seconds: 60       # 自动同步周期（秒，最小 5）
+    antigravity_dir: ""        # 留空默认使用 ~/.gemini/antigravity
+  logger:
+    path: ""                   # 日志输出目录，留空默认使用进程当前工作目录
+    rotate_size_mb: 10         # 单文件轮转上限 (MB)
+    rotate_expire_days: 7      # 日志保留天数
+    rotate_backup_compress: 9  # Gzip 压缩级别 (0-9)
+  telemetry:
+    team_enabled: false                                    # 是否启用家庭组 HTTPS 同步（默认关闭）
+    team_url: "https://your-team-server.example.com:8443"  # 自建家庭组上报与拉取地址
+    ca_file: "./certs/team_usage_ca.pem"                   # 自定义自签 CA PEM 路径，留空使用系统根证书
+```
+
+## 开机自启
+- **Windows**：首次启动自动写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AntigravityTokenDashboardGo`（可在网页右上角「… → 开机自启动」随时开关）。
+- **macOS**：首次启动自动写入 `~/Library/LaunchAgents/com.antigravity.token-dashboard-go.plist`（可在网页右上角「… → 开机自启动」随时开关）。
+- **Linux**：首次启动自动写入 `~/.config/autostart/antigravity-token-dashboard-go.desktop`（可在网页右上角「… → 开机自启动」随时开关）。
+
+## 目录内容（`gf build` 六平台标准产物结构）
+- `bin/windows_amd64/antigravity-dashboard.exe` — Windows 64 位单文件版（含系统托盘，无黑框）
+- `bin/windows_386/antigravity-dashboard.exe` — Windows 32 位单文件版（含系统托盘，无黑框）
+- `bin/darwin_arm64/antigravity-dashboard` — macOS Apple Silicon (M1/M2/M3/M4) 单文件版
+- `bin/darwin_amd64/antigravity-dashboard` — macOS Intel 64 位单文件版
+- `bin/linux_amd64/antigravity-dashboard` — Linux 64 位单文件版
+- `bin/linux_386/antigravity-dashboard` — Linux 32 位单文件版
+- `open_dashboard_go.bat` — Windows 启动脚本
+- `open_dashboard_go.command` — macOS 启动脚本（双击可运行）
+- `open_dashboard_go.sh` — Linux 启动脚本
+- `build_mac.sh` — macOS 本机编译脚本（开启 `CGO_ENABLED=1` 原生菜单栏托盘）
+
+## 本地构建
+所有基础跨平台参数均配置在 `hack/config.yaml` 的 `gfcli.build` 节点中：
+- 完整构建 React 前端 + 同步静态资源 + `gf build` 六平台产物 + 刷新发布包：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\build_all.ps1
+  ```
+- macOS 本机编译原生 Cocoa 菜单栏托盘版：
+  ```bash
+  ./build_mac.sh
+  ```
+
+## 常用命令行参数
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--port` | `18765` | 本地回环监听端口（覆盖 `config.yaml`） |
+| `--interval` | `60` | 自动同步周期（秒，覆盖 `config.yaml`） |
+| `--once` | `false` | 执行一次采集导出后退出（不启动托盘与 HTTP 服务） |
+| `--no-open` | `false` | 启动时不自动打开浏览器 |
+| `--antigravity-dir` | `~/.gemini/antigravity` | Antigravity 主数据目录 |
+| `--state-dir` | `~/.antigravity-token-dashboard` | 主题、家庭组配置、共享配额状态目录 |
+| `--disable-team` | `false` | 禁用家庭组 HTTPS 同步 |
+| `--gf.gcfg.file` | `config.yaml` | GoFrame 官方配置文件名参数 |
+| `--gf.gcfg.path` | 当前目录 / `manifest/config` | GoFrame 官方配置目录参数 |

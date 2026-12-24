@@ -1,0 +1,52 @@
+# Binaries & release archives
+bin/
+dist/
+*.exe
+*.exe~
+antigravity-dashboard
+*.dll
+*.so
+*.dylib
+
+# Frontend dependencies & build outputs (embedded at build time)
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+assets/dashboard/*
+!assets/dashboard/.gitkeep
+
+# Private certificates & keys
+certs/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Local runtime configuration (keep example template & GoFrame CLI build config)
+config.yaml
+config.yml
+config.toml
+config.json
+manifest/config/config.yaml
+manifest/config/config.yml
+!manifest/config/config.example.yaml
+!hack/config.yaml
+
+# Local SQLite databases, logs, & temporary files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+manifest/sql/schema.db
+*.log
+*.log.gz
+*.lock
+*.tmp
+
+# IDE & OS clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,28 @@
+gfcli:
+  build:
+    name: "antigravity-dashboard"
+    arch: "amd64,386"
+    system: "windows,linux"
+    cgo: 0
+    path: "./bin"
+    extra: '-trimpath -ldflags="-s -w"'
+    exitWhenError: true
+    varMap:
+      appName: "antigravity-dashboard"
+      buildTool: "gf-build"
+  gen:
+    dao:
+      - link: "sqlite::@file(manifest/sql/schema.db)"
+        tables: "profile,conversation_summaries,steps,gen_metadata,trajectory_metadata_blob"
+        path: "./internal"
+        daoPath: "dao"
+        doPath: "model/do"
+        entityPath: "model/entity"
+        jsonCase: "Snake"
+        descriptionTag: true
+        stdTime: true
+        clear: true
+    ctrl:
+      srcFolder: "api"
+      dstFolder: "internal/controller"
+      clear: false

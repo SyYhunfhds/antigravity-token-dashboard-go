@@ -1,0 +1,548 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FileCode2,
+  Globe,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ScrollText,
+  Server,
+} from 'lucide-react';
+import type { DashboardSettings, SettingsResponse } from '../types/telemetry';
+import { fetchSettings, saveSettings } from '../lib/api';
+
+interface SettingsTabProps {
+  onSettingsSaved?: (res: SettingsResponse) => void;
+}
+
+const RELOAD_LABELS: Record<string, string> = {
+  logger: '日志',
+  telemetry: '遥测服务',
+  scheduler: '同步调度',
+  server: '服务配置',
+};
+
+const COMPRESS_OPTIONS = [
+  { value: 0, label: '0 — 不压缩' },
+  { value: 1, label: '1 — 最快压缩' },
+  { value: 2, label: '2' },
+  { value: 3, label: '3' },
+  { value: 4, label: '4' },
+  { value: 5, label: '5' },
+  { value: 6, label: '6 — 标准压缩' },
+  { value: 7, label: '7' },
+  { value: 8, label: '8' },
+  { value: 9, label: '9 — 最高压缩（默认）' },
+];
+
+function cloneSettings(s: DashboardSettings): DashboardSettings {
+  return {
+    server: { ...s.server },
+    logger: { ...s.logger },
+    telemetry: { ...s.telemetry },
+  };
+}
+
+export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
+  const [response, setResponse] = useState<SettingsResponse | null>(null);
+  const [draft, setDraft] = useState<DashboardSettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [saveSuccess, setSaveSuccess] = useState('');
+  const [restartRequired, setRestartRequired] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError('');
+    setSaveError('');
+    try {
+      const res = await fetchSettings();
+      setResponse(res);
+      setDraft(cloneSettings(res.settings));
+      setRestartRequired(Boolean(res.restart_required));
+    } catch (err) {
+      setLoadError(
+        err instanceof Error
+          ? `无法加载配置：${err.message}（请确认本地看板后台正在运行）`
+          : '无法加载配置，请确认本地看板后台正在运行。',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleRestoreDefaults = () => {
+    if (!response?.defaults) return;
+    setDraft(cloneSettings(response.defaults));
+    setSaveError('');
+    setSaveSuccess('已填充默认值，请点击「保存配置」使更改生效。');
+  };
+
+  const validateDraft = (d: DashboardSettings): string | null => {
+    if (!Number.isInteger(d.server.port) || d.server.port < 1 || d.server.port > 65535) {
+      return '本地监听端口必须是 1–65535 之间的整数。';
+    }
+    if (!Number.isInteger(d.server.interval_seconds) || d.server.interval_seconds < 5) {
+      return '同步周期（秒）必须是不小于 5 的整数。';
+    }
+    if (!Number.isFinite(d.logger.rotate_size_mb) || d.logger.rotate_size_mb < 1) {
+      return '日志单文件轮转大小（MB）必须不小于 1。';
+    }
+    if (!Number.isInteger(d.logger.rotate_expire_days) || d.logger.rotate_expire_days < 0) {
+      return '日志轮转保留天数必须是不小于 0 的整数。';
+    }
+    if (
+      !Number.isInteger(d.logger.rotate_backup_compress) ||
+      d.logger.rotate_backup_compress < 0 ||
+      d.logger.rotate_backup_compress > 9
+    ) {
+      return 'Gzip 压缩等级必须是 0–9 之间的整数。';
+    }
+    if (d.telemetry.team_enabled && !d.telemetry.team_url.trim()) {
+      return '启用遥测与家庭组同步时，请填写遥测服务端地址。';
+    }
+    return null;
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draft || saving) return;
+    const validationErr = validateDraft(draft);
+    if (validationErr) {
+      setSaveError(validationErr);
+      setSaveSuccess('');
+      return;
+    }
+
+    setSaving(true);
+    setSaveError('');
+    setSaveSuccess('');
+    try {
+      const payload: DashboardSettings = {
+        server: {
+          port: Math.trunc(draft.server.port),
+          interval_seconds: Math.trunc(draft.server.interval_seconds),
+          antigravity_dir: draft.server.antigravity_dir.trim(),
+        },
+        logger: {
+          path: draft.logger.path.trim(),
+          rotate_size_mb: Math.trunc(draft.logger.rotate_size_mb),
+          rotate_expire_days: Math.trunc(draft.logger.rotate_expire_days),
+          rotate_backup_compress: Math.trunc(draft.logger.rotate_backup_compress),
+        },
+        telemetry: {
+          team_enabled: Boolean(draft.telemetry.team_enabled),
+          team_url: draft.telemetry.team_url.trim(),
+          ca_file: draft.telemetry.ca_file.trim(),
+        },
+      };
+      const updated = await saveSettings(payload);
+      setResponse(updated);
+      setDraft(cloneSettings(updated.settings));
+      setRestartRequired(Boolean(updated.restart_required));
+      const reloadedList = (updated.reloaded || []).map((k) => RELOAD_LABELS[k] || k);
+      const reloadedText = reloadedList.length > 0 ? `并热重载：${reloadedList.join('、')}` : '';
+      setSaveSuccess(`配置已保存${reloadedText}${updated.restart_required ? '（部分改动需重启程序生效）' : ''}。`);
+      onSettingsSaved?.(updated);
+    } catch (err) {
+      setSaveError(err instanceof Error ? `保存失败：${err.message}` : '保存配置失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const inputCls =
+    'h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100';
+
+  if (loading && !draft) {
+    return (
+      <div className="dash-card flex items-center justify-center gap-2 p-10 text-sm text-slate-500 dark:text-slate-400">
+        <RefreshCw className="h-4 w-4 animate-spin" />
+        正在加载配置…
+      </div>
+    );
+  }
+
+  if (loadError && !draft) {
+    return (
+      <div className="dash-card space-y-3 border-l-4 border-l-rose-500 p-5">
+        <div className="flex items-center gap-2 text-sm font-semibold text-rose-700 dark:text-rose-300">
+          <AlertTriangle className="h-4 w-4" />
+          加载配置失败
+        </div>
+        <p className="text-xs text-slate-600 dark:text-slate-300">{loadError}</p>
+        <button
+          type="button"
+          onClick={() => void load()}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          重试
+        </button>
+      </div>
+    );
+  }
+
+  if (!draft || !response) return null;
+
+  return (
+    <form onSubmit={handleSave} className="space-y-5">
+      {/* Top Status Banner */}
+      <div className="dash-card flex flex-wrap items-center justify-between gap-3 p-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-500/12 text-blue-600 dark:bg-sky-500/15 dark:text-sky-400">
+            <FileCode2 className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-slate-900 dark:text-white">配置文件</span>
+              {response.config_exists ? (
+                <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  已加载配置文件
+                </span>
+              ) : (
+                <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                  无配置文件，当前使用内置默认值
+                </span>
+              )}
+            </div>
+            <div
+              className="font-mono-num mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400"
+              title={response.config_path}
+            >
+              {response.config_path || 'config.yaml'}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {restartRequired && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/12 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div>
+            <div className="font-bold">需要重启程序以生效</div>
+            <p className="mt-0.5">
+              检测到需要重启的配置变更（例如修改了本地监听端口）。请退出并重新启动看板程序后，新端口将开始生效。
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Section 1: Logger Settings (glog) */}
+      <section className="dash-card p-5">
+        <div className="mb-4 flex items-center gap-2.5 border-b border-[var(--border-hairline)] pb-3">
+          <ScrollText className="h-4 w-4 text-blue-600 dark:text-sky-400" />
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">日志配置 (glog)</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              控制运行日志输出目录、轮转体积、保留周期与历史归档 Gzip 压缩等级。
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="md:col-span-2">
+            <label htmlFor="cfg-log-path" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              日志输出目录
+            </label>
+            <input
+              id="cfg-log-path"
+              type="text"
+              value={draft.logger.path}
+              onChange={(e) =>
+                setDraft((prev) => (prev ? { ...prev, logger: { ...prev.logger, path: e.target.value } } : prev))
+              }
+              placeholder="留空则使用当前工作目录 (cwd)"
+              className={inputCls}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="cfg-log-size" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              单文件轮转大小 (MB)
+            </label>
+            <input
+              id="cfg-log-size"
+              type="number"
+              min={1}
+              step={1}
+              value={draft.logger.rotate_size_mb}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev
+                    ? { ...prev, logger: { ...prev.logger, rotate_size_mb: Number(e.target.value) } }
+                    : prev,
+                )
+              }
+              className={`${inputCls} font-mono-num`}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="cfg-log-days" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              轮转保留天数
+            </label>
+            <input
+              id="cfg-log-days"
+              type="number"
+              min={0}
+              step={1}
+              value={draft.logger.rotate_expire_days}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev
+                    ? { ...prev, logger: { ...prev.logger, rotate_expire_days: Number(e.target.value) } }
+                    : prev,
+                )
+              }
+              className={`${inputCls} font-mono-num`}
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <label htmlFor="cfg-log-compress" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              Gzip 压缩等级 (0–9)
+            </label>
+            <select
+              id="cfg-log-compress"
+              value={draft.logger.rotate_backup_compress}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        logger: { ...prev.logger, rotate_backup_compress: Number(e.target.value) },
+                      }
+                    : prev,
+                )
+              }
+              className={inputCls}
+            >
+              {COMPRESS_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 2: Telemetry & Family Sync */}
+      <section className="dash-card p-5">
+        <div className="mb-4 flex items-center gap-2.5 border-b border-[var(--border-hairline)] pb-3">
+          <Globe className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">遥测与家庭组服务</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              配置多设备家庭组用量同步服务端及 TLS 自定义 CA 证书。
+            </p>
+          </div>
+        </div>
+
+        <div className="space-y-4">
+          <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subdock)] px-4 py-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">启用家庭组 / 遥测同步</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                开启后将定时上报本机汇总用量并拉取家庭组成员用量数据
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.telemetry.team_enabled}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev
+                    ? { ...prev, telemetry: { ...prev.telemetry, team_enabled: e.target.checked } }
+                    : prev,
+                )
+              }
+              className="h-4 w-4 shrink-0 accent-blue-600"
+            />
+          </label>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div>
+              <label htmlFor="cfg-team-url" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                遥测服务端地址
+              </label>
+              <input
+                id="cfg-team-url"
+                type="text"
+                value={draft.telemetry.team_url}
+                onChange={(e) =>
+                  setDraft((prev) =>
+                    prev
+                      ? { ...prev, telemetry: { ...prev.telemetry, team_url: e.target.value } }
+                      : prev,
+                  )
+                }
+                placeholder="https://your-team-server.example.com:8443"
+                className={`${inputCls} font-mono-num`}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="cfg-ca-file" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                自定义 CA 证书文件路径
+              </label>
+              <input
+                id="cfg-ca-file"
+                type="text"
+                value={draft.telemetry.ca_file}
+                onChange={(e) =>
+                  setDraft((prev) =>
+                    prev
+                      ? { ...prev, telemetry: { ...prev.telemetry, ca_file: e.target.value } }
+                      : prev,
+                  )
+                }
+                placeholder="留空则使用系统默认 CA 证书"
+                className={inputCls}
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 3: Server & Collector Settings */}
+      <section className="dash-card p-5">
+        <div className="mb-4 flex items-center gap-2.5 border-b border-[var(--border-hairline)] pb-3">
+          <Server className="h-4 w-4 text-purple-600 dark:text-purple-400" />
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">服务与采集配置</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              配置本地 Web 服务端口、定时采集频率以及 Antigravity 本地数据路径。
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div>
+            <label htmlFor="cfg-port" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              本地监听端口 (1–65535)
+            </label>
+            <input
+              id="cfg-port"
+              type="number"
+              min={1}
+              max={65535}
+              step={1}
+              value={draft.server.port}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev ? { ...prev, server: { ...prev.server, port: Number(e.target.value) } } : prev,
+                )
+              }
+              className={`${inputCls} font-mono-num`}
+            />
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">修改端口需重启程序生效</p>
+          </div>
+
+          <div>
+            <label htmlFor="cfg-interval" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              同步周期（秒，≥ 5）
+            </label>
+            <input
+              id="cfg-interval"
+              type="number"
+              min={5}
+              step={1}
+              value={draft.server.interval_seconds}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev
+                    ? { ...prev, server: { ...prev.server, interval_seconds: Number(e.target.value) } }
+                    : prev,
+                )
+              }
+              className={`${inputCls} font-mono-num`}
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <label htmlFor="cfg-ag-dir" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              Antigravity 数据目录
+            </label>
+            <input
+              id="cfg-ag-dir"
+              type="text"
+              value={draft.server.antigravity_dir}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev
+                    ? { ...prev, server: { ...prev.server, antigravity_dir: e.target.value } }
+                    : prev,
+                )
+              }
+              placeholder="留空则自动探测 ~/.gemini/antigravity"
+              className={inputCls}
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Feedback & Action Bar */}
+      {(saveError || saveSuccess) && (
+        <div
+          role="status"
+          className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs ${
+            saveError
+              ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+              : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+          }`}
+        >
+          {saveError ? (
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          ) : (
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+          )}
+          <span>{saveError || saveSuccess}</span>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-end gap-2.5">
+        <button
+          type="button"
+          disabled={saving || loading}
+          onClick={handleRestoreDefaults}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          恢复默认
+        </button>
+
+        <button
+          type="button"
+          disabled={saving || loading}
+          onClick={() => void load()}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          重新加载
+        </button>
+
+        <button
+          type="submit"
+          disabled={saving || loading}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:opacity-50"
+        >
+          <Save className="h-3.5 w-3.5" />
+          {saving ? '保存中…' : '保存配置'}
+        </button>
+      </div>
+    </form>
+  );
+}

@@ -1,0 +1,16 @@
+# GoFrame v2 官方配置模板（复制为 ./config.yaml 或 ./manifest/config/config.yaml 使用）
+# 未提供任何 config.yaml 时，程序会直接以内置 creasty/defaults 默认值零配置启动。
+dashboard:
+  server:
+    port: 18765                # 本地回环监听端口 (1-65535)，修改后需重启生效
+    interval_seconds: 60       # 自动同步周期（秒，最小 5）
+    antigravity_dir: ""        # 留空默认自动探测 ~/.gemini/antigravity
+  logger:
+    path: ""                   # 日志输出目录，留空默认使用进程当前工作目录
+    rotate_size_mb: 10         # 单文件轮转上限 (MB)
+    rotate_expire_days: 7      # 日志保留天数
+    rotate_backup_compress: 9  # Gzip 压缩级别 (0-9)
+  telemetry:
+    team_enabled: false                                    # 是否启用家庭组 / 遥测 HTTPS 同步（开源默认关闭）
+    team_url: "https://your-team-server.example.com:8443"  # 自建遥测服务端地址
+    ca_file: "./certs/team_usage_ca.pem"                   # 可选自定义自签 CA 证书路径，留空使用系统根证书

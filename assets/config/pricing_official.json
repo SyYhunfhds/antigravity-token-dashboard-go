@@ -1,0 +1,279 @@
+{
+  "retrieved_at": "2026-12-12",
+  "note": "Vendor list prices as published on the pages below, captured on the date above. `config/pricing.json` must agree with every entry here; tests/test_pricing.py fails otherwise. Prices are per 1M tokens in USD, Standard tier.",
+  "sources": {
+    "claude": {
+      "url": "https://docs.claude.com/en/docs/about-claude/pricing",
+      "columns": ["input", "output", "cache_write_5m", "cache_write_1h", "cache_read"]
+    },
+    "gemini": {
+      "url": "https://ai.google.dev/gemini-api/docs/pricing",
+      "columns": ["input", "output", "cache_read"],
+      "notes": "Implicit context caching only, so there is no separate cache-write charge."
+    }
+  },
+  "models": {
+    "1400": {
+      "source": "claude",
+      "source_model": "Claude Opus 5.5",
+      "input": 4.0,
+      "output": 20.0,
+      "cache_write_5m": 5.0,
+      "cache_write_1h": 8.0,
+      "cache_read": 0.2
+    },
+    "1401": {
+      "source": "claude",
+      "source_model": "Claude Opus 5.5",
+      "input": 4.0,
+      "output": 20.0,
+      "cache_write_5m": 5.0,
+      "cache_write_1h": 8.0,
+      "cache_read": 0.2
+    },
+    "1402": {
+      "source": "claude",
+      "source_model": "Claude Opus 5.5",
+      "input": 4.0,
+      "output": 20.0,
+      "cache_write_5m": 5.0,
+      "cache_write_1h": 8.0,
+      "cache_read": 0.2
+    },
+    "1403": {
+      "source": "claude",
+      "source_model": "Claude Sonnet 5.5",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 4.0,
+      "cache_read": 0.1
+    },
+    "1404": {
+      "source": "claude",
+      "source_model": "Claude Sonnet 5.5",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 4.0,
+      "cache_read": 0.1
+    },
+    "1405": {
+      "source": "claude",
+      "source_model": "Claude Sonnet 5.5",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 4.0,
+      "cache_read": 0.1
+    },
+    "1026": {
+      "source": "claude",
+      "source_model": "Claude Opus 4.6",
+      "input": 5.0,
+      "output": 25.0,
+      "cache_write_5m": 6.25,
+      "cache_write_1h": 10.0,
+      "cache_read": 0.5
+    },
+    "1035": {
+      "source": "claude",
+      "source_model": "Claude Sonnet 4.6",
+      "input": 3.0,
+      "output": 15.0,
+      "cache_write_5m": 3.75,
+      "cache_write_1h": 6.0,
+      "cache_read": 0.3
+    },
+    "1427": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Carbon",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "changes_on": {
+        "2026-12-01": { "input": 4.0, "output": 20.0, "cache_read": 0.2 }
+      }
+    },
+    "1437": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Carbon",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "changes_on": {
+        "2026-12-01": { "input": 4.0, "output": 20.0, "cache_read": 0.2 }
+      }
+    },
+    "1438": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Carbon",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "changes_on": {
+        "2026-12-01": { "input": 4.0, "output": 20.0, "cache_read": 0.2 }
+      }
+    },
+    "1417": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Argon",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "changes_on": {
+        "2026-12-01": { "input": 4.0, "output": 20.0, "cache_read": 0.2 }
+      }
+    },
+    "1418": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Argon",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "changes_on": {
+        "2026-12-01": { "input": 4.0, "output": 20.0, "cache_read": 0.2 }
+      }
+    },
+    "1419": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Argon",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "changes_on": {
+        "2026-12-01": { "input": 4.0, "output": 20.0, "cache_read": 0.2 }
+      }
+    },
+    "1525": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Hydrogen",
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+    },
+    "1526": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Hydrogen",
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+    },
+    "1527": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Hydrogen",
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+    },
+    "1528": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Hydrogen",
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+    },
+    "1530": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Hydrogen",
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+    },
+    "1532": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Neon",
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.15
+    },
+    "1533": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Neon",
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.15
+    },
+    "1534": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Neon",
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.15
+    },
+    "1535": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Neon",
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.15
+    },
+    "1537": {
+      "source": "gemini",
+      "source_model": "Gemini 4 Neon",
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.15
+    },
+    "1318": {
+      "source": "gemini",
+      "source_model": "Gemini 3.8 Flash",
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "changes_on": {
+        "2027-01-01": { "input": 1.5, "output": 7.5, "cache_read": 0.15 }
+      }
+    },
+    "1319": {
+      "source": "gemini",
+      "source_model": "Gemini 3.8 Flash",
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "changes_on": {
+        "2027-01-01": { "input": 1.5, "output": 7.5, "cache_read": 0.15 }
+      }
+    },
+    "1320": {
+      "source": "gemini",
+      "source_model": "Gemini 3.8 Flash",
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "changes_on": {
+        "2027-01-01": { "input": 1.5, "output": 7.5, "cache_read": 0.15 }
+      }
+    },
+    "1071": {
+      "source": "gemini",
+      "source_model": "Gemini 3.6 Flash",
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "changes_on": {
+        "2027-01-01": { "input": 1.5, "output": 7.5, "cache_read": 0.15 }
+      }
+    },
+    "1072": {
+      "source": "gemini",
+      "source_model": "Gemini 3.6 Flash",
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "changes_on": {
+        "2027-01-01": { "input": 1.5, "output": 7.5, "cache_read": 0.15 }
+      }
+    },
+    "1073": {
+      "source": "gemini",
+      "source_model": "Gemini 3.6 Flash",
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "changes_on": {
+        "2027-01-01": { "input": 1.5, "output": 7.5, "cache_read": 0.15 }
+      }
+    }
+  }
+}

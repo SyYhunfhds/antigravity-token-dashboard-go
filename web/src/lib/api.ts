@@ -1,0 +1,244 @@
+import type {
+  AutostartState,
+  DashboardSettings,
+  SettingsResponse,
+  SyncState,
+  TeamUsagePayload,
+  TelemetryData,
+  TelemetryMeta,
+  ThemeMode,
+  TurnsStore,
+  UpdateState,
+} from '../types/telemetry';
+
+declare global {
+  interface Window {
+    __TELEMETRY_DATA__?: TelemetryData;
+    __TELEMETRY_META__?: TelemetryMeta;
+    __TELEMETRY_TURNS__?: TurnsStore;
+    __TELEMETRY_TURNS_REVISION__?: string;
+  }
+}
+
+export function isLocalLiveHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  const isLoopback = host === '127.0.0.1' || host === 'localhost';
+  const params = new URLSearchParams(window.location.search);
+  const isDemo = params.get('demo') === '1' || params.get('demo') === 'true';
+  return window.location.protocol === 'http:' && isLoopback && !isDemo;
+}
+
+function loadLegacyScript(src: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => {
+      s.remove();
+      resolve();
+    };
+    s.onerror = () => {
+      s.remove();
+      reject(new Error(`Failed to load ${src}`));
+    };
+    document.head.appendChild(s);
+  });
+}
+
+export async function fetchMeta(): Promise<TelemetryMeta | null> {
+  const bust = `?t=${Date.now()}`;
+  try {
+    const res = await fetch(`./meta.json${bust}`, { cache: 'no-store' });
+    if (res.ok) return (await res.json()) as TelemetryMeta;
+  } catch {
+    // fallback below
+  }
+  try {
+    await loadLegacyScript(`./meta.js${bust}`);
+    return window.__TELEMETRY_META__ ?? null;
+  } catch {
+    return window.__TELEMETRY_META__ ?? null;
+  }
+}
+
+export async function fetchTelemetryData(): Promise<TelemetryData | null> {
+  const bust = `?t=${Date.now()}`;
+  try {
+    const res = await fetch(`./data.json${bust}`, { cache: 'no-store' });
+    if (res.ok) return (await res.json()) as TelemetryData;
+  } catch {
+    // fallback below
+  }
+  try {
+    await loadLegacyScript(`./data.js${bust}`);
+    return window.__TELEMETRY_DATA__ ?? null;
+  } catch {
+    return window.__TELEMETRY_DATA__ ?? null;
+  }
+}
+
+export async function fetchTurnsData(revision?: string): Promise<TurnsStore | null> {
+  const q = revision ? `?v=${encodeURIComponent(revision)}` : `?t=${Date.now()}`;
+  try {
+    const res = await fetch(`./turns.json${q}`, { cache: 'no-store' });
+    if (res.ok) return (await res.json()) as TurnsStore;
+  } catch {
+    // fallback below
+  }
+  try {
+    await loadLegacyScript(`./turns.js${q}`);
+    return window.__TELEMETRY_TURNS__ ?? null;
+  } catch {
+    return window.__TELEMETRY_TURNS__ ?? null;
+  }
+}
+
+export async function postTheme(theme: ThemeMode): Promise<void> {
+  try {
+    await fetch('/__dashboard/theme', {
+      method: 'POST',
+      headers: {
+        'X-Dashboard-Action': 'theme',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ theme }),
+      keepalive: true,
+    });
+  } catch {
+    // ignore offline / static host
+  }
+}
+
+export async function triggerSync(force = false): Promise<SyncState | null> {
+  try {
+    const res = await fetch(`/__dashboard/sync${force ? '' : '?auto=1'}`, {
+      method: 'POST',
+      headers: { 'X-Dashboard-Action': 'sync' },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as SyncState;
+  } catch {
+    return null;
+  }
+}
+
+export async function getSyncStatus(): Promise<SyncState | null> {
+  try {
+    const res = await fetch('/__dashboard/sync', {
+      method: 'GET',
+      headers: { 'X-Dashboard-Action': 'sync' },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as SyncState;
+  } catch {
+    return null;
+  }
+}
+
+export async function getTeamUsage(revision?: string): Promise<{ status: number; data: TeamUsagePayload | null }> {
+  const query = revision ? `?revision=${encodeURIComponent(revision)}` : '';
+  const res = await fetch(`/__dashboard/team-usage${query}`, {
+    method: 'GET',
+    headers: { 'X-Dashboard-Action': 'team-usage' },
+  });
+  if (res.status === 304) return { status: 304, data: null };
+  if (!res.ok) return { status: res.status, data: null };
+  return { status: res.status, data: (await res.json()) as TeamUsagePayload };
+}
+
+export async function postTeamUsage(patch: {
+  nickname?: string;
+  color?: string;
+  group?: string;
+}): Promise<TeamUsagePayload> {
+  const res = await fetch('/__dashboard/team-usage', {
+    method: 'POST',
+    headers: {
+      'X-Dashboard-Action': 'team-usage',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as TeamUsagePayload;
+}
+
+export async function getAutostart(): Promise<AutostartState | null> {
+  try {
+    const res = await fetch('/__dashboard/autostart', {
+      method: 'GET',
+      headers: { 'X-Dashboard-Action': 'autostart' },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as AutostartState;
+  } catch {
+    return null;
+  }
+}
+
+export async function postAutostart(enabled: boolean): Promise<AutostartState> {
+  const res = await fetch('/__dashboard/autostart', {
+    method: 'POST',
+    headers: {
+      'X-Dashboard-Action': 'autostart',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ enabled }),
+  });
+  const payload = (await res.json().catch(() => null)) as AutostartState | null;
+  if (!res.ok) {
+    throw new Error(payload?.error || `HTTP ${res.status}`);
+  }
+  return payload || { supported: true, enabled };
+}
+
+export async function getUpdateStatus(): Promise<UpdateState | null> {
+  try {
+    const res = await fetch('/__dashboard/update', {
+      method: 'GET',
+      headers: { 'X-Dashboard-Action': 'update' },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as UpdateState;
+  } catch {
+    return null;
+  }
+}
+
+export async function postStopDashboard(): Promise<number> {
+  const res = await fetch('/__dashboard/stop', {
+    method: 'POST',
+    headers: { 'X-Dashboard-Action': 'stop' },
+  });
+  return res.status;
+}
+
+export async function fetchSettings(): Promise<SettingsResponse> {
+  const res = await fetch('/__dashboard/settings', {
+    method: 'GET',
+    headers: { 'X-Dashboard-Action': 'settings' },
+    cache: 'no-store',
+  });
+  const payload = (await res.json().catch(() => null)) as (SettingsResponse & { error?: string }) | null;
+  if (!res.ok || !payload) {
+    throw new Error(payload?.error || `HTTP ${res.status}`);
+  }
+  return payload;
+}
+
+export async function saveSettings(settings: DashboardSettings): Promise<SettingsResponse> {
+  const res = await fetch('/__dashboard/settings', {
+    method: 'POST',
+    headers: {
+      'X-Dashboard-Action': 'settings',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(settings),
+  });
+  const payload = (await res.json().catch(() => null)) as (SettingsResponse & { error?: string }) | null;
+  if (!res.ok || !payload) {
+    throw new Error(payload?.error || `HTTP ${res.status}`);
+  }
+  return payload;
+}

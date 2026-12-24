@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity 用量与额度看板</title>
+  <link rel="icon" type="image/x-icon" href="./favicon.ico" />
+  <meta name="description" content="Offline telemetry for LLM token use, context caching, reasoning tokens and quota in Antigravity IDE." />
+  <meta name="dashboard-local-theme" content="">
+  <script>
+    (function () {
+      var meta = document.querySelector('meta[name="dashboard-local-theme"]');
+      var savedTheme = meta ? meta.getAttribute('content') : '';
+      try {
+        if (savedTheme !== 'light' && savedTheme !== 'dark') {
+          savedTheme = localStorage.getItem('antigravity_dashboard_theme') || '';
+        }
+      } catch (e) {}
+      var theme = savedTheme === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', theme);
+      document.documentElement.classList.remove('light', 'dark');
+      document.documentElement.classList.add(theme);
+    })();
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>
