@@ -1,6 +1,8 @@
 # Antigravity 额度计费扩展看板 (GoFrame v2 + React 单文件版)
 
-基于 **GoFrame v2**（`gf build` / `gcfg` / `gdb` / `glog` / `gf gen dao` / `gf gen ctrl`）+ **`samber/do/v2`** + **`creasty/defaults`** + **React 19 + Tailwind CSS v4** + **`//go:embed`** 构建的单文件离线看板。支持 **Windows / macOS / Linux** 六平台，前端 SPA、模型目录、定价配置与自签 CA 全部编译进可执行文件，开箱即用，无需安装 Python 或 Node.js。
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1_(Source--Available)-orange.svg)](LICENSE)
+
+基于 **GoFrame v2**（`gf build` / `gcfg` / `gdb` / `glog` / `gf gen dao` / `gf gen ctrl`）+ **`samber/do/v2`** + **`creasty/defaults`** + **React 19 + Tailwind CSS v4** + **`//go:embed`** 构建的单文件离线看板。支持 **Windows / macOS / Linux** 六平台，前端 SPA、模型目录与定价配置全部编译进可执行文件，开箱即用，无需安装 Python 或 Node.js。
 
 ## 快速启动
 
@@ -114,3 +116,10 @@ dashboard:
 | `--disable-team` | `false` | 禁用家庭组 HTTPS 同步 |
 | `--gf.gcfg.file` | `config.yaml` | GoFrame 官方配置文件名参数 |
 | `--gf.gcfg.path` | 当前目录 / `manifest/config` | GoFrame 官方配置目录参数 |
+
+## 许可证
+
+本项目采用 **[MIT + No Capture License (MITNC-1.1)](LICENSE)**（源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)，SPDX：`LicenseRef-MITNC-1.1`）发布：
+- 除协议第 2 条定义的受限主体（Excluded Parties，例如在公众模型与特权/内部模型间实施不对称研究限制或 VIP 封闭门控的基础模型训练方及其采集/训练管线）外，所有个人与组织均享有与 MIT 协议同等的自由使用、修改、分发与商用权限。
+- 因包含受限主体排除条款，本协议在 OSI 定义下属于 **Source-Available（源码可用）** 协议而非 OSI Open Source 协议。
+- 上游致谢：本地遥测数据结构与协议设计灵感源自 MIT 协议的上游项目 `antigravity-token-dashboard`，本仓库为完全独立重写的 GoFrame v2 + React 单文件实现。

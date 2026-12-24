@@ -55,6 +55,7 @@ foreach ($t in $targets) {
   New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
   Copy-Item -Force (Join-Path $PSScriptRoot ("bin\" + $t.Sub + "\" + $t.File)) (Join-Path $dstSub $t.File)
 }
+Copy-Item -Force (Join-Path $PSScriptRoot "LICENSE") (Join-Path $distDir "LICENSE")
 Copy-Item -Force (Join-Path $PSScriptRoot "README.md") (Join-Path $distDir "README.md")
 Copy-Item -Force (Join-Path $PSScriptRoot "open_dashboard_go.bat") (Join-Path $distDir "open_dashboard_go.bat")
 
