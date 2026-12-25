@@ -336,7 +336,7 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 		c.setPeekNote(groupID, NoteFail)
 		return
 	}
-	defer resp.Body.Close()
+	defer drainBody(resp.Body)
 
 	var (
 		now     = time.Now()

@@ -119,6 +119,54 @@ var Package = do.Package(
 	do.Lazy(NewClientWithInjector),
 )
 
+type TeamConnCap int
+
+const (
+	TeamMaxIdle  TeamConnCap = 4
+	TeamHostIdle TeamConnCap = 2
+	TeamHostMax  TeamConnCap = 4
+)
+
+type TeamTimeCap time.Duration
+
+const (
+	TeamReqCap    TeamTimeCap = TeamTimeCap(10 * time.Second)
+	TeamIdleTTL   TeamTimeCap = TeamTimeCap(30 * time.Second)
+	TeamTLSCap    TeamTimeCap = TeamTimeCap(10 * time.Second)
+	TeamExpectCap TeamTimeCap = TeamTimeCap(1 * time.Second)
+)
+
+type TeamByteCap int64
+
+const (
+	TeamDrainCap TeamByteCap = 64 * 1024
+)
+
+func newTeamCli(tlsCfg *tls.Config) *http.Client {
+	return &http.Client{
+		Timeout: time.Duration(TeamReqCap),
+		Transport: &http.Transport{
+			TLSClientConfig:       tlsCfg,
+			MaxIdleConns:          int(TeamMaxIdle),
+			MaxIdleConnsPerHost:   int(TeamHostIdle),
+			MaxConnsPerHost:       int(TeamHostMax),
+			IdleConnTimeout:       time.Duration(TeamIdleTTL),
+			TLSHandshakeTimeout:   time.Duration(TeamTLSCap),
+			ExpectContinueTimeout: time.Duration(TeamExpectCap),
+		},
+	}
+}
+
+func drainBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	{
+		_, _ = io.Copy(io.Discard, io.LimitReader(body, int64(TeamDrainCap)))
+		_ = body.Close()
+	}
+}
+
 func NewClient(stateDir, baseURL, caPath string, disabled bool, log *glog.Logger) *Client {
 	if log == nil {
 		log = g.Log()
@@ -152,17 +200,12 @@ func NewClient(stateDir, baseURL, caPath string, disabled bool, log *glog.Logger
 	}
 
 	c := &Client{
-		log:      log,
-		stateDir: stateDir,
-		baseURL:  baseURL,
-		disabled: disabled,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: tlsCfg,
-			},
-		},
-		shared: emptySnapshot(),
+		log:        log,
+		stateDir:   stateDir,
+		baseURL:    baseURL,
+		disabled:   disabled,
+		httpClient: newTeamCli(tlsCfg),
+		shared:     emptySnapshot(),
 		status: initStatus,
 		groups: []map[string]string{
 			{"id": "default", "name": "家庭组 1"},
@@ -203,15 +246,14 @@ func (c *Client) Reconfigure(teamEnabled bool, baseURL, caPath string) {
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.disabled = !teamEnabled
-	c.baseURL = baseURL
-	c.peekMap = make(map[string]*peekEntry)
-	c.httpClient = &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: tlsCfg,
-		},
+	var (
+		prev = c.httpClient
+	)
+	{
+		c.disabled = !teamEnabled
+		c.baseURL = baseURL
+		c.peekMap = make(map[string]*peekEntry)
+		c.httpClient = newTeamCli(tlsCfg)
 	}
 	if c.disabled {
 		c.status = "已禁用家庭组同步"
@@ -219,6 +261,11 @@ func (c *Client) Reconfigure(teamEnabled bool, baseURL, caPath string) {
 		c.status = "未配置遥测服务端地址"
 	} else {
 		c.status = "等待同步"
+	}
+	c.mu.Unlock()
+
+	if prev != nil {
+		prev.CloseIdleConnections()
 	}
 }
 
@@ -594,8 +641,7 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 		postReq.Header.Set("X-Antigravity-Usage", "1")
 		postReq.Header.Set("Authorization", "Bearer "+profile.Secret)
 		if resp, err := c.httpClient.Do(postReq); err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-			_ = resp.Body.Close()
+			drainBody(resp.Body)
 			if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 				c.log.Warningf(ctx, "家庭组上报返回 HTTP %d", resp.StatusCode)
 			}
@@ -620,7 +666,7 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 		c.setFailure(epoch, "共享同步失败，下轮自动重试")
 		return
 	}
-	defer resp.Body.Close()
+	defer drainBody(resp.Body)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()

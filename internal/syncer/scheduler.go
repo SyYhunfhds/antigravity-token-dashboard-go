@@ -221,6 +221,7 @@ func (s *Scheduler) RunOnce() (*aggregator.ExportResult, error) {
 			})
 		}
 	}
+	rpc.CloseIdle()
 
 	var sharedQuota *aggregator.SharedQuotaState
 	if s.teamClient != nil {

@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,85 @@ import (
 
 	"antigravity-token-dashboard-go/internal/telemetry"
 )
+
+type ConnCap int
+
+const (
+	LoopMaxIdle  ConnCap = 4
+	LoopHostIdle ConnCap = 2
+	LoopHostMax  ConnCap = 4
+)
+
+type TimeCap time.Duration
+
+const (
+	LoopIdleTTL  TimeCap = TimeCap(10 * time.Second)
+	LoopTLSCap   TimeCap = TimeCap(2 * time.Second)
+	ProbeTimeCap TimeCap = TimeCap(1 * time.Second)
+)
+
+type ByteCap int64
+
+const (
+	ProbeReadCap  ByteCap = 512
+	ProbeDrainCap ByteCap = 64 * 1024
+)
+
+type Scheme string
+
+const (
+	SchemeHTTP  Scheme = "http"
+	SchemeHTTPS Scheme = "https"
+)
+
+type HeaderKey string
+
+const (
+	HeaderType HeaderKey = "Content-Type"
+	HeaderCSRF HeaderKey = "X-Codeium-Csrf-Token"
+)
+
+type MimeType string
+
+const (
+	MimeJSON MimeType = "application/json"
+)
+
+type BodyText string
+
+const (
+	EmptyJSON  BodyText = "{}"
+	RespMarker BodyText = `"response"`
+)
+
+var (
+	loopSchemes = []Scheme{SchemeHTTP, SchemeHTTPS}
+
+	loopNet = &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        int(LoopMaxIdle),
+		MaxIdleConnsPerHost: int(LoopHostIdle),
+		MaxConnsPerHost:     int(LoopHostMax),
+		IdleConnTimeout:     time.Duration(LoopIdleTTL),
+		TLSHandshakeTimeout: time.Duration(LoopTLSCap),
+		ForceAttemptHTTP2:   false,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // Loopback 127.0.0.1 self-signed local language server
+		},
+	}
+
+	loopCli = &http.Client{
+		Transport: loopNet,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+)
+
+// CloseIdle closes any idle keep-alive sockets held by the shared loopback RPC transport.
+func CloseIdle() {
+	loopNet.CloseIdleConnections()
+}
 
 const (
 	QuotaSummaryMethod = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
@@ -54,18 +134,13 @@ type LiveQuotaSummary struct {
 	ObservedAt   time.Time    `json:"-"`
 }
 
-func newLoopbackHTTPClient(timeout time.Duration) *http.Client {
-	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: nil,
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true, // Loopback 127.0.0.1 self-signed local language server
-			},
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+func drainClose(body io.ReadCloser, limit ByteCap) {
+	if body == nil {
+		return
+	}
+	{
+		_, _ = io.Copy(io.Discard, io.LimitReader(body, int64(limit)))
+		_ = body.Close()
 	}
 }
 
@@ -128,22 +203,31 @@ func DiscoverEndpoints(primaryDir string, extraDirs []string) []EndpointCredenti
 }
 
 func probeQuotaEndpoint(port int, csrf string) bool {
-	client := newLoopbackHTTPClient(1 * time.Second)
-	for _, scheme := range []string{"http", "https"} {
-		url := fmt.Sprintf("%s://127.0.0.1:%d%s", scheme, port, QuotaSummaryMethod)
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader([]byte("{}")))
+	for _, scheme := range loopSchemes {
+		var (
+			url    = fmt.Sprintf("%s://127.0.0.1:%d%s", scheme, port, QuotaSummaryMethod)
+			ctx, cancel = context.WithTimeout(context.Background(), time.Duration(ProbeTimeCap))
+		)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader([]byte(EmptyJSON)))
 		if err != nil {
+			cancel()
 			continue
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Codeium-Csrf-Token", csrf)
-		resp, err := client.Do(req)
+		{
+			req.Header.Set(string(HeaderType), string(MimeJSON))
+			req.Header.Set(string(HeaderCSRF), csrf)
+		}
+		resp, err := loopCli.Do(req)
 		if err != nil {
+			cancel()
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		_ = resp.Body.Close()
-		if resp.StatusCode == 200 && bytes.Contains(body, []byte(`"response"`)) {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(ProbeReadCap)))
+		{
+			drainClose(resp.Body, ProbeDrainCap)
+			cancel()
+		}
+		if resp.StatusCode == http.StatusOK && bytes.Contains(body, []byte(RespMarker)) {
 			return true
 		}
 	}
@@ -152,38 +236,51 @@ func probeQuotaEndpoint(port int, csrf string) bool {
 
 func fetchRPCJSON(ep EndpointCredentials, method string, reqBody []byte, timeout time.Duration, maxBytes int64) (map[string]any, error) {
 	if len(reqBody) == 0 {
-		reqBody = []byte("{}")
+		reqBody = []byte(EmptyJSON)
 	}
-	client := newLoopbackHTTPClient(timeout)
-	var lastErr error
-	for _, scheme := range []string{"http", "https"} {
-		url := fmt.Sprintf("%s://127.0.0.1:%d%s", scheme, ep.Port, method)
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(reqBody))
+	var (
+		lastErr error
+	)
+	for _, scheme := range loopSchemes {
+		var (
+			url         = fmt.Sprintf("%s://127.0.0.1:%d%s", scheme, ep.Port, method)
+			ctx, cancel = context.WithTimeout(context.Background(), timeout)
+		)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
 		if err != nil {
+			cancel()
 			lastErr = err
 			continue
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Codeium-Csrf-Token", ep.CSRFToken)
-		resp, err := client.Do(req)
+		{
+			req.Header.Set(string(HeaderType), string(MimeJSON))
+			req.Header.Set(string(HeaderCSRF), ep.CSRFToken)
+		}
+		resp, err := loopCli.Do(req)
 		if err != nil {
+			cancel()
 			lastErr = err
 			continue
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		_ = resp.Body.Close()
+		{
+			drainClose(resp.Body, ProbeDrainCap)
+			cancel()
+		}
 		if readErr != nil {
 			lastErr = readErr
 			continue
 		}
-		if resp.StatusCode != 200 {
+		if resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			continue
 		}
 		if int64(len(raw)) > maxBytes {
 			return nil, fmt.Errorf("response exceeds size limit")
 		}
-		var out map[string]any
+		var (
+			out map[string]any
+		)
 		if err := json.Unmarshal(raw, &out); err != nil {
 			lastErr = err
 			continue
