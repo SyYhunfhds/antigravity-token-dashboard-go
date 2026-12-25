@@ -42,6 +42,7 @@ const (
 	NoteSynced SyncNote = "已同步"
 	NotePeeked SyncNote = "只读查看中"
 	NoteBadGrp SyncNote = "所选家庭组不可用"
+	NoteBadTLS SyncNote = "TLS 证书未受信任，请在「设置」页导入连接串或 CA 证书"
 	NoteFail   SyncNote = "共享同步失败，稍后重试"
 )
 
@@ -204,6 +205,14 @@ func (c *Client) peekMode(groupID string, ownGroup string) PeekMode {
 	return PeekOther
 }
 
+// OwnGroup returns the persisted reporting group ID for this local client.
+func (c *Client) OwnGroup(ctx context.Context) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_ = c.ensureProfile(ctx)
+	return c.profile.TeamGroup
+}
+
 // ViewGroup returns either the own group's view or a strictly read-only peeked group view.
 // Peeking never modifies team-usage.db, never POSTs local usage, and never touches shared_quota.json.
 func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string) GroupView {
@@ -333,7 +342,11 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 	resp, err := httpCli.Do(req)
 	if err != nil {
 		c.log.Warningf(ctx, "只读拉取家庭组 %s 失败：%v", groupID, err)
-		c.setPeekNote(groupID, NoteFail)
+		if isTLSErr(err) {
+			c.setPeekNote(groupID, NoteBadTLS)
+		} else {
+			c.setPeekNote(groupID, NoteFail)
+		}
 		return
 	}
 	defer drainBody(resp.Body)

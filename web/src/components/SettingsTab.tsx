@@ -1,17 +1,50 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   FileCode2,
   Globe,
+  Link2,
   RefreshCw,
   RotateCcw,
   Save,
   ScrollText,
   Server,
+  Share2,
+  ShieldCheck,
 } from 'lucide-react';
 import type { DashboardSettings, SettingsResponse } from '../types/telemetry';
-import { fetchSettings, saveSettings } from '../lib/api';
+import { exportTeamBundle, fetchSettings, importTeamBundle, saveSettings } from '../lib/api';
+
+const AGTEAM_URI_PREFIX = 'agteam://';
+const COPIED_RESET_MS = 3500;
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', 'true');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 interface SettingsTabProps {
   onSettingsSaved?: (res: SettingsResponse) => void;
@@ -55,6 +88,15 @@ export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
   const [saveSuccess, setSaveSuccess] = useState('');
   const [restartRequired, setRestartRequired] = useState(false);
 
+  const [bundleInput, setBundleInput] = useState('');
+  const [applyBundleGroup, setApplyBundleGroup] = useState(true);
+  const [bundleImporting, setBundleImporting] = useState(false);
+  const [bundleExporting, setBundleExporting] = useState(false);
+  const [exportedUri, setExportedUri] = useState('');
+  const [bundleCopied, setBundleCopied] = useState(false);
+  const [bundleError, setBundleError] = useState('');
+  const [bundleSuccess, setBundleSuccess] = useState('');
+
   const load = useCallback(async () => {
     setLoading(true);
     setLoadError('');
@@ -84,6 +126,74 @@ export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
     setDraft(cloneSettings(response.defaults));
     setSaveError('');
     setSaveSuccess('已填充默认值，请点击「保存配置」使更改生效。');
+  };
+
+  const handleImportBundle = async () => {
+    if (bundleImporting) return;
+    const trimmed = bundleInput.trim();
+    if (!trimmed) {
+      setBundleError('请先粘贴 agteam:// 连接串。');
+      setBundleSuccess('');
+      return;
+    }
+    if (!trimmed.toLowerCase().startsWith(AGTEAM_URI_PREFIX)) {
+      setBundleError(`连接串必须以 ${AGTEAM_URI_PREFIX} 开头。`);
+      setBundleSuccess('');
+      return;
+    }
+    setBundleImporting(true);
+    setBundleError('');
+    setBundleSuccess('');
+    try {
+      const res = await importTeamBundle(trimmed, applyBundleGroup);
+      setResponse(res.settings_response);
+      setDraft(cloneSettings(res.settings_response.settings));
+      setRestartRequired(Boolean(res.settings_response.restart_required));
+      setBundleInput('');
+      const parts = ['已导入服务端地址'];
+      if (res.has_ca) parts.push('与 CA 证书');
+      if (res.group_applied && res.group) parts.push(`并切换至家庭组「${res.group}」`);
+      setBundleSuccess(`${parts.join('')}，已热重载生效！`);
+      onSettingsSaved?.(res.settings_response);
+    } catch (err) {
+      setBundleError(err instanceof Error ? `导入失败：${err.message}` : '导入连接串失败，请检查内容是否完整。');
+    } finally {
+      setBundleImporting(false);
+    }
+  };
+
+  const handleExportBundle = async () => {
+    if (bundleExporting) return;
+    setBundleExporting(true);
+    setBundleError('');
+    setBundleSuccess('');
+    try {
+      const res = await exportTeamBundle();
+      setExportedUri(res.uri);
+      const copied = await copyTextSafe(res.uri);
+      if (copied) {
+        setBundleCopied(true);
+        setTimeout(() => setBundleCopied(false), COPIED_RESET_MS);
+      }
+      setBundleSuccess(
+        copied
+          ? '已生成并复制到剪贴板，请仅在群内私发。'
+          : '已生成连接串，请在下方预览框中手动复制。',
+      );
+    } catch (err) {
+      setBundleError(err instanceof Error ? `生成失败：${err.message}` : '生成分享连接串失败。');
+    } finally {
+      setBundleExporting(false);
+    }
+  };
+
+  const handleCopyPreview = async () => {
+    if (!exportedUri) return;
+    const copied = await copyTextSafe(exportedUri);
+    if (copied) {
+      setBundleCopied(true);
+      setTimeout(() => setBundleCopied(false), COPIED_RESET_MS);
+    }
   };
 
   const validateDraft = (d: DashboardSettings): string | null => {
@@ -238,6 +348,139 @@ export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
           </div>
         </div>
       )}
+
+      {/* Quick Join Card: agteam:// One-Line Import & Export */}
+      <section className="dash-card border-blue-500/30 p-5 dark:border-sky-500/30">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-500/12 text-blue-600 dark:bg-sky-500/15 dark:text-sky-400">
+              <Link2 className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">家庭组快速接入（一行连接串）</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                通过 <code className="font-mono-num">agteam://</code> 一键同步服务端地址、CA 证书与推荐家庭组，无需手动配置。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+          {/* Import Sub-section */}
+          <div className="space-y-3">
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              导入连接串（适合新用户 / 群友）
+            </div>
+            <textarea
+              rows={2}
+              value={bundleInput}
+              onChange={(e) => {
+                setBundleInput(e.target.value);
+                if (bundleError) setBundleError('');
+              }}
+              placeholder="粘贴 agteam://... 连接串，自动写入服务端地址与 CA 证书"
+              aria-label="家庭组连接串"
+              className="font-mono-num w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={applyBundleGroup}
+                  onChange={(e) => setApplyBundleGroup(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-blue-600"
+                />
+                同时切换至连接串内推荐家庭组
+              </label>
+              <button
+                type="button"
+                disabled={bundleImporting || !bundleInput.trim()}
+                onClick={() => void handleImportBundle()}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                {bundleImporting ? '导入中…' : '一键导入并启用'}
+              </button>
+            </div>
+          </div>
+
+          {/* Export Sub-section */}
+          <div className="flex flex-col justify-between space-y-3 border-t border-[var(--border-hairline)] pt-4 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-5">
+            <div className="space-y-2.5">
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                生成分享连接串（适合已配置好的管理员）
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={bundleExporting || !draft.telemetry.team_url.trim()}
+                  onClick={() => void handleExportBundle()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  {bundleCopied ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Share2 className="h-3.5 w-3.5" />
+                  )}
+                  {bundleExporting
+                    ? '生成中…'
+                    : bundleCopied
+                      ? '已复制，请仅在群内私发'
+                      : '生成并复制分享连接串'}
+                </button>
+                {!draft.telemetry.team_url.trim() && (
+                  <span className="text-[11px] text-slate-400">需先配置遥测服务端地址</span>
+                )}
+              </div>
+
+              {exportedUri && (
+                <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1.5 dark:border-slate-700 dark:bg-slate-900">
+                  <input
+                    type="text"
+                    readOnly
+                    value={exportedUri}
+                    aria-label="已生成的分享连接串"
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="font-mono-num min-w-0 flex-1 bg-transparent px-1.5 text-[11px] text-slate-700 focus:outline-none dark:text-slate-300"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyPreview()}
+                    title="复制连接串"
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                  >
+                    {bundleCopied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                    {bundleCopied ? '已复制' : '复制'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+              <span>连接串包含服务端地址与 CA 公钥，请勿公开分享到公网。</span>
+            </div>
+          </div>
+        </div>
+
+        {(bundleError || bundleSuccess) && (
+          <div
+            role="status"
+            className={`mt-4 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+              bundleError
+                ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+            }`}
+          >
+            {bundleError ? (
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>{bundleError || bundleSuccess}</span>
+          </div>
+        )}
+      </section>
 
       {/* Section 1: Logger Settings (glog) */}
       <section className="dash-card p-5">

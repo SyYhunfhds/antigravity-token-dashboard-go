@@ -149,3 +149,29 @@ type SettingsPostRes struct {
 	Settings        config.DashboardSettings `json:"settings"`
 	Defaults        config.DashboardSettings `json:"defaults"`
 }
+
+type TeamBundleGetReq struct {
+	g.Meta `path:"/team-bundle" method:"get" tags:"Dashboard" summary:"Export portable agteam:// connection bundle"`
+}
+
+type TeamBundleGetRes struct {
+	URI   string `json:"uri"`
+	URL   string `json:"url"`
+	HasCA bool   `json:"has_ca"`
+	Group string `json:"group"`
+}
+
+type TeamBundleImportReq struct {
+	g.Meta     `path:"/team-bundle/import" method:"post" tags:"Dashboard" summary:"Import portable agteam:// connection bundle"`
+	URI        string `json:"uri"`
+	ApplyGroup bool   `json:"apply_group"`
+}
+
+type TeamBundleImportRes struct {
+	URL              string         `json:"url"`
+	HasCA            bool           `json:"has_ca"`
+	CAFile           string         `json:"ca_file"`
+	Group            string         `json:"group"`
+	GroupApplied     bool           `json:"group_applied"`
+	SettingsResponse SettingsGetRes `json:"settings_response"`
+}

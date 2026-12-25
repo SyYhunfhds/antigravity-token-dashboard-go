@@ -45,10 +45,16 @@ type DashboardSettings struct {
 	Telemetry TelemetrySettings `yaml:"telemetry" json:"telemetry"`
 }
 
-// DefaultSettings populates a fresh DashboardSettings via creasty/defaults.
+// DefaultSettings populates a fresh DashboardSettings via creasty/defaults,
+// overlaid with optional compile-time `-ldflags -X` hooks when present.
 func DefaultSettings() DashboardSettings {
-	var s DashboardSettings
-	_ = defaults.Set(&s)
+	var (
+		s DashboardSettings
+	)
+	{
+		_ = defaults.Set(&s)
+		applyBuilt(&s)
+	}
 	return s
 }
 

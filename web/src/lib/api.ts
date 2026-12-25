@@ -3,6 +3,8 @@ import type {
   DashboardSettings,
   SettingsResponse,
   SyncState,
+  TeamBundleExportRes,
+  TeamBundleImportRes,
   TeamUsagePayload,
   TelemetryData,
   TelemetryMeta,
@@ -243,6 +245,35 @@ export async function saveSettings(settings: DashboardSettings): Promise<Setting
     body: JSON.stringify(settings),
   });
   const payload = (await res.json().catch(() => null)) as (SettingsResponse & { error?: string }) | null;
+  if (!res.ok || !payload) {
+    throw new Error(payload?.error || `HTTP ${res.status}`);
+  }
+  return payload;
+}
+
+export async function exportTeamBundle(): Promise<TeamBundleExportRes> {
+  const res = await fetch('/__dashboard/team-bundle', {
+    method: 'GET',
+    headers: { 'X-Dashboard-Action': 'settings' },
+    cache: 'no-store',
+  });
+  const payload = (await res.json().catch(() => null)) as (TeamBundleExportRes & { error?: string }) | null;
+  if (!res.ok || !payload) {
+    throw new Error(payload?.error || `HTTP ${res.status}`);
+  }
+  return payload;
+}
+
+export async function importTeamBundle(uri: string, applyGroup: boolean): Promise<TeamBundleImportRes> {
+  const res = await fetch('/__dashboard/team-bundle/import', {
+    method: 'POST',
+    headers: {
+      'X-Dashboard-Action': 'settings',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ uri, apply_group: applyGroup }),
+  });
+  const payload = (await res.json().catch(() => null)) as (TeamBundleImportRes & { error?: string }) | null;
   if (!res.ok || !payload) {
     throw new Error(payload?.error || `HTTP ${res.status}`);
   }

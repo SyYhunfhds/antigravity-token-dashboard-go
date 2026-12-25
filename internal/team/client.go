@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -21,7 +22,6 @@ import (
 	"sync"
 	"time"
 
-	"antigravity-token-dashboard-go/assets"
 	"antigravity-token-dashboard-go/internal/aggregator"
 	"antigravity-token-dashboard-go/internal/catalog"
 	"antigravity-token-dashboard-go/internal/config"
@@ -167,6 +167,33 @@ func drainBody(body io.ReadCloser) {
 	}
 }
 
+func resolveCAPEM(caPath string) []byte {
+	var (
+		trimmed = strings.TrimSpace(caPath)
+	)
+	if trimmed != "" {
+		if raw, err := os.ReadFile(trimmed); err == nil && len(raw) > 0 {
+			return raw
+		}
+	}
+	if built, ok := config.BuiltCAPEM(); ok {
+		return built
+	}
+	return nil
+}
+
+func isTLSErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var (
+		unk x509.UnknownAuthorityError
+		inv x509.CertificateInvalidError
+		hst x509.HostnameError
+	)
+	return errors.As(err, &unk) || errors.As(err, &inv) || errors.As(err, &hst)
+}
+
 func NewClient(stateDir, baseURL, caPath string, disabled bool, log *glog.Logger) *Client {
 	if log == nil {
 		log = g.Log()
@@ -176,17 +203,14 @@ func NewClient(stateDir, baseURL, caPath string, disabled bool, log *glog.Logger
 	}
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 
-	var caPEM []byte
-	if strings.TrimSpace(caPath) != "" {
-		caPEM, _ = os.ReadFile(strings.TrimSpace(caPath))
-	}
-	if len(caPEM) == 0 {
-		caPEM, _ = assets.ReadConfigFile("team_usage_ca.pem")
-	}
-
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	var (
+		caPEM  = resolveCAPEM(caPath)
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	)
 	if len(caPEM) > 0 {
-		pool := x509.NewCertPool()
+		var (
+			pool = x509.NewCertPool()
+		)
 		if pool.AppendCertsFromPEM(caPEM) {
 			tlsCfg.RootCAs = pool
 		}
@@ -229,17 +253,14 @@ func (c *Client) Reconfigure(teamEnabled bool, baseURL, caPath string) {
 	}
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 
-	var caPEM []byte
-	if strings.TrimSpace(caPath) != "" {
-		caPEM, _ = os.ReadFile(strings.TrimSpace(caPath))
-	}
-	if len(caPEM) == 0 {
-		caPEM, _ = assets.ReadConfigFile("team_usage_ca.pem")
-	}
-
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	var (
+		caPEM  = resolveCAPEM(caPath)
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	)
 	if len(caPEM) > 0 {
-		pool := x509.NewCertPool()
+		var (
+			pool = x509.NewCertPool()
+		)
 		if pool.AppendCertsFromPEM(caPEM) {
 			tlsCfg.RootCAs = pool
 		}
@@ -330,16 +351,25 @@ func (c *Client) ensureProfile(ctx context.Context) error {
 		return err
 	}
 	if row == nil {
-		buf := make([]byte, 32)
+		var (
+			buf      = make([]byte, 32)
+			initGrp  = DefaultGroupID
+			builtGrp = strings.TrimSpace(config.BuiltTeamGroup)
+		)
+		if builtGrp != "" && ValidGroupID(builtGrp) {
+			initGrp = builtGrp
+		}
 		_, _ = rand.Read(buf)
-		secret := hex.EncodeToString(buf)
-		sum := sha256.Sum256(buf)
-		nickname := "成员 " + hex.EncodeToString(sum[:])[:8]
+		var (
+			secret   = hex.EncodeToString(buf)
+			sum      = sha256.Sum256(buf)
+			nickname = "成员 " + hex.EncodeToString(sum[:])[:8]
+		)
 		_, err := dao.Profile.Ctx(ctx).Data(modeldo.Profile{
 			Slot:      1,
 			Secret:    secret,
 			Nickname:  nickname,
-			TeamGroup: DefaultGroupID,
+			TeamGroup: initGrp,
 		}).InsertIgnore()
 		if err != nil {
 			return err
@@ -663,7 +693,11 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 	resp, err := c.httpClient.Do(getReq)
 	if err != nil {
 		c.log.Warningf(ctx, "家庭组拉取失败：%v", err)
-		c.setFailure(epoch, "共享同步失败，下轮自动重试")
+		if isTLSErr(err) {
+			c.setFailure(epoch, string(NoteBadTLS))
+		} else {
+			c.setFailure(epoch, "共享同步失败，下轮自动重试")
+		}
 		return
 	}
 	defer drainBody(resp.Body)

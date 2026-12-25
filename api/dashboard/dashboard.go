@@ -23,4 +23,6 @@ type IDashboardV1 interface {
 	StopPost(ctx context.Context, req *v1.StopPostReq) (res *v1.StopPostRes, err error)
 	SettingsGet(ctx context.Context, req *v1.SettingsGetReq) (res *v1.SettingsGetRes, err error)
 	SettingsPost(ctx context.Context, req *v1.SettingsPostReq) (res *v1.SettingsPostRes, err error)
+	TeamBundleGet(ctx context.Context, req *v1.TeamBundleGetReq) (res *v1.TeamBundleGetRes, err error)
+	TeamBundleImport(ctx context.Context, req *v1.TeamBundleImportReq) (res *v1.TeamBundleImportRes, err error)
 }

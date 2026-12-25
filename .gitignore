@@ -1,6 +1,9 @@
 # Binaries & release archives
 bin/
 dist/
+dist/private/
+build_private*.ps1
+build_private*.sh
 *.exe
 *.exe~
 antigravity-dashboard

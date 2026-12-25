@@ -398,3 +398,19 @@ export interface SettingsResponse {
   settings: DashboardSettings;
   defaults: DashboardSettings;
 }
+
+export interface TeamBundleExportRes {
+  uri: string;
+  url: string;
+  has_ca: boolean;
+  group: string;
+}
+
+export interface TeamBundleImportRes {
+  url: string;
+  has_ca: boolean;
+  ca_file: string;
+  group: string;
+  group_applied: boolean;
+  settings_response: SettingsResponse;
+}
