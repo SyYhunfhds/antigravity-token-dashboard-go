@@ -143,14 +143,7 @@ function getInitialSidebarExpanded(): boolean {
   const stored = readStored<boolean | null>(`${PREF_PREFIX}sidebar_expanded`, null, (v): v is boolean | null =>
     isBoolean(v),
   );
-  if (stored !== null) return stored;
-  try {
-    const legacy = localStorage.getItem('antigravity_sidebar_expanded');
-    if (legacy !== null) return legacy === 'true';
-  } catch {
-    // ignore
-  }
-  return true;
+  return stored ?? true;
 }
 
 function getInitialTab(): TabId {
@@ -605,32 +598,54 @@ export function App() {
       <aside
         aria-label="主导航"
         className={`sticky top-0 hidden h-screen shrink-0 flex-col border-r border-[var(--card-border)] bg-[var(--surface-subdock)] transition-[width] duration-200 md:flex ${
-          sidebarExpanded ? 'w-60' : 'w-16'
+          sidebarExpanded ? 'w-56' : 'w-16'
         }`}
       >
-        <div className="flex h-16 items-center justify-between border-b border-[var(--border-hairline)] px-3.5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs dark:bg-sky-500">
-              <Activity className="h-4 w-4" />
-            </div>
-            {sidebarExpanded && (
+        {sidebarExpanded ? (
+          <div className="flex h-14 items-center justify-between border-b border-[var(--border-hairline)] px-3.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs dark:bg-sky-500">
+                <Activity className="h-4 w-4" />
+              </div>
               <div className="min-w-0">
                 <div className="truncate text-sm font-bold tracking-tight text-slate-900 dark:text-white">
                   Antigravity
                 </div>
                 <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">用量与额度看板</div>
               </div>
-            )}
+            </div>
+            <button
+              type="button"
+              onClick={toggleSidebar}
+              title="收起侧栏"
+              aria-label="收起侧栏"
+              className="cursor-pointer rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={toggleSidebar}
-            title={sidebarExpanded ? '收起侧栏' : '展开侧栏'}
-            className="cursor-pointer rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-          >
-            {sidebarExpanded ? <ChevronLeft className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-          </button>
-        </div>
+        ) : (
+          <div className="flex flex-col items-center gap-2 border-b border-[var(--border-hairline)] px-2 py-3">
+            <button
+              type="button"
+              onClick={toggleSidebar}
+              title="展开侧栏"
+              aria-label="展开侧栏"
+              className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs transition-opacity hover:opacity-90 dark:bg-sky-500"
+            >
+              <Activity className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleSidebar}
+              title="展开侧栏"
+              aria-label="展开侧栏"
+              className="flex h-7 w-10 cursor-pointer items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--surface-card)] text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
         <nav className="flex-1 space-y-1 p-2.5" role="tablist">
           {NAV_ITEMS.map((item) => {
