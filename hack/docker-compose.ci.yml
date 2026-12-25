@@ -124,7 +124,7 @@ services:
         cp manifest/config/config.example.yaml "$${S}/manifest/config/"
         zip -rq "release-out/Antigravity-Dashboard-$${TAG}-all.zip" "$${S}"
         rm -rf "$${S}"
-        (cd release-out && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+        (cd release-out && sha256sum *.zip *.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
         ls -lh release-out
         echo "PASS: ci-release completed cleanly."
 
