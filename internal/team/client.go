@@ -62,24 +62,6 @@ type profileRecord struct {
 	TeamGroup string
 }
 
-type sharedSnapshot struct {
-	Members      []any          `json:"members"`
-	Rows         []any          `json:"rows"`
-	Hourly       []any          `json:"hourly"`
-	CycleSplits  []any          `json:"cycle_splits"`
-	MemberColors map[string]any `json:"member_colors"`
-}
-
-func emptySnapshot() sharedSnapshot {
-	return sharedSnapshot{
-		Members:      []any{},
-		Rows:         []any{},
-		Hourly:       []any{},
-		CycleSplits:  []any{},
-		MemberColors: map[string]any{},
-	}
-}
-
 type hourBucket struct {
 	hour      int64
 	model     string
@@ -103,8 +85,10 @@ type Client struct {
 	disabled       bool
 	dbReady        bool
 	profile        profileRecord
-	shared         sharedSnapshot
+	shared         snapData
+	hasSnap        bool
 	revision       string
+	cursor         string
 	lastSync       *int64
 	status         string
 	groups         []map[string]string
@@ -260,7 +244,7 @@ func NewClient(stateDir, baseURL, caPath string, disabled bool, log *glog.Logger
 		baseURL:    baseURL,
 		disabled:   disabled,
 		httpClient: newTeamCli(tlsCfg),
-		shared:     emptySnapshot(),
+		shared:     emptySnap(),
 		status: initStatus,
 		groups: []map[string]string{
 			{"id": "default", "name": "家庭组 1"},
@@ -306,6 +290,10 @@ func (c *Client) Reconfigure(teamEnabled bool, baseURL, caPath string) {
 	{
 		c.disabled = !teamEnabled
 		c.baseURL = baseURL
+		c.shared = emptySnap()
+		c.hasSnap = false
+		c.revision = ""
+		c.cursor = ""
 		c.peekMap = make(map[string]*peekEntry)
 		c.peekFlight = make(map[string]chan struct{})
 		c.httpClient = newTeamCli(tlsCfg)
@@ -532,8 +520,10 @@ func (c *Client) SetGroup(groupID string) (string, bool) {
 	{
 		c.profile.TeamGroup = groupID
 		c.groupEpoch++
-		c.shared = emptySnapshot()
+		c.shared = emptySnap()
+		c.hasSnap = false
 		c.revision = ""
+		c.cursor = ""
 		c.lastSync = nil
 		c.status = "正在切换家庭组…"
 		c.sharedQuota = nil
@@ -584,25 +574,13 @@ func (c *Client) View(knownRevision string) map[string]any {
 		view["rows"] = c.shared.Rows
 		view["hourly"] = c.shared.Hourly
 		view["cycle_splits"] = c.shared.CycleSplits
-		colors := make(map[string]any, len(c.shared.MemberColors)+1)
-		for k, v := range c.shared.MemberColors {
-			colors[k] = v
-		}
-		if c.profile.Color != "" {
-			colors[member] = c.profile.Color
-		} else {
-			delete(colors, member)
-		}
-		view["member_colors"] = colors
+		view["member_colors"] = copyOwnColors(c.shared.MemberColors, member, c.profile.Color)
 	}
 	return view
 }
 
-func (c *Client) usageURL(groupID string) string {
-	if groupID == "" || groupID == DefaultGroupID {
-		return c.baseURL + "/v1/usage"
-	}
-	return c.baseURL + "/v1/usage?group=" + url.QueryEscape(groupID)
+func (c *Client) usageURL(groupID string, cursor string) string {
+	return buildUsageURL(c.baseURL, groupID, cursor)
 }
 
 func aggregateBuckets(turnsByConvo map[string][]telemetry.Turn, oldest, now int64) []hourBucket {
@@ -808,6 +786,7 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 	var (
 		profile      = c.profile
 		prevRev      = c.revision
+		prevCursor   string
 		epoch        = c.groupEpoch
 		sendColors   = c.supportsColors
 		httpCli      = c.httpClient
@@ -816,6 +795,9 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 		forcePost    = c.forcePost
 		prevBuckets  = c.cachedBuckets
 	)
+	if c.hasSnap {
+		prevCursor = c.cursor
+	}
 	c.mu.Unlock()
 
 	defer httpCli.CloseIdleConnections()
@@ -908,7 +890,7 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 		}
 
 		bodyBytes, _ := json.Marshal(upload)
-		postReq, err := http.NewRequest(http.MethodPost, c.usageURL(profile.TeamGroup), bytes.NewReader(bodyBytes))
+		postReq, err := http.NewRequest(http.MethodPost, c.usageURL(profile.TeamGroup, ""), bytes.NewReader(bodyBytes))
 		if err == nil {
 			{
 				postReq.Header.Set("Content-Type", "application/json")
@@ -944,145 +926,161 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 		}
 	}
 
-	// 2. Conditional GET /v1/usage
-	getReq, err := http.NewRequest(http.MethodGet, c.usageURL(profile.TeamGroup), nil)
-	if err != nil {
-		c.recordFailure(epoch, "共享同步失败，下轮自动重试", nowTime)
-		return
-	}
-	{
-		getReq.Header.Set("X-Antigravity-Usage", "1")
-		if prevRev != "" {
-			getReq.Header.Set("If-None-Match", prevRev)
-		}
-	}
-	resp, err := httpCli.Do(getReq)
+	// 2. Conditional GET /v1/usage (with header-negotiated incremental cursor)
+	resp, err := c.doUsageGet(ctx, httpCli, profile.TeamGroup, prevRev, prevCursor)
 	if err != nil {
 		c.log.Warningf(ctx, "家庭组拉取失败：%v", err)
 		if isTLSErr(err) {
 			c.recordFailure(epoch, string(NoteBadTLS), nowTime)
 		} else {
-			c.recordFailure(epoch, "共享同步失败，下轮自动重试", nowTime)
+			c.recordFailure(epoch, string(NoteFail), nowTime)
 		}
 		return
 	}
+	if prevCursor != "" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusGone) {
+		drainBody(resp.Body)
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.cursor = ""
+		}
+		c.mu.Unlock()
+		resp, err = c.doUsageGet(ctx, httpCli, profile.TeamGroup, "", "")
+		if err != nil {
+			c.log.Warningf(ctx, "家庭组回退全量拉取失败：%v", err)
+			if isTLSErr(err) {
+				c.recordFailure(epoch, string(NoteBadTLS), nowTime)
+			} else {
+				c.recordFailure(epoch, string(NoteFail), nowTime)
+			}
+			return
+		}
+	}
 	defer drainBody(resp.Body)
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if epoch != c.groupEpoch {
-		return
-	}
-	if resp.Header.Get("X-Antigravity-Member-Colors") == "1" {
-		c.supportsColors = true
-	}
-	if resp.Header.Get("X-Antigravity-Groups") == "1" {
-		c.supportsGroups = true
-	}
-
+	var (
+		hdrCursor = strings.TrimSpace(resp.Header.Get(string(HeaderCursor)))
+		hdrMode   = resp.Header.Get(string(HeaderCursorMode))
+		hdrETag   = resp.Header.Get(string(HeaderETag))
+		hdrColor  = resp.Header.Get(string(HeaderColor))
+		hdrGroup  = resp.Header.Get(string(HeaderGroup))
+	)
 	if resp.StatusCode == http.StatusNotModified {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if epoch != c.groupEpoch {
+			return
+		}
 		var (
 			ts = now
 		)
 		{
+			if hdrColor == string(ValTrue) {
+				c.supportsColors = true
+			}
+			if hdrGroup == string(ValTrue) {
+				c.supportsGroups = true
+			}
+			if hdrCursor != "" {
+				c.cursor = hdrCursor
+			}
+			if hdrETag != "" {
+				c.revision = hdrETag
+			}
 			c.lastSync = &ts
-			c.status = "已同步"
+			c.status = string(NoteSynced)
 			c.failCount = 0
 			c.nextRetry = time.Time{}
 		}
 		return
 	}
 	if resp.StatusCode == http.StatusNotFound && profile.TeamGroup != DefaultGroupID {
-		c.status = "所选家庭组不可用，请在设置中重新选择"
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.status = string(NoteBadGrp)
+		}
+		c.mu.Unlock()
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
 		c.log.Warningf(ctx, "家庭组拉取返回 HTTP %d", resp.StatusCode)
-		c.status = "共享同步失败，下轮自动重试"
-		if resp.StatusCode >= http.StatusInternalServerError {
-			c.failCount++
-			c.nextRetry = nowTime.Add(backoffDelay(c.failCount))
-		}
-		return
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
-	if err != nil {
-		c.status = "共享同步失败，下轮自动重试"
-		return
-	}
-	var (
-		snap map[string]any
-	)
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		c.status = "共享同步失败，下轮自动重试"
-		return
-	}
-
-	var (
-		parsed = emptySnapshot()
-	)
-	if v, ok := snap["members"].([]any); ok {
-		parsed.Members = v
-	}
-	if v, ok := snap["rows"].([]any); ok {
-		parsed.Rows = v
-	}
-	if v, ok := snap["hourly"].([]any); ok {
-		parsed.Hourly = v
-	}
-	if v, ok := snap["cycle_splits"].([]any); ok {
-		parsed.CycleSplits = v
-	}
-	if v, ok := snap["member_colors"].(map[string]any); ok {
-		parsed.MemberColors = v
-	}
-	if rawGroups, ok := snap["groups"].([]any); ok && len(rawGroups) > 0 {
-		var (
-			nextGroups = make([]map[string]string, 0, len(rawGroups))
-		)
-		for _, item := range rawGroups {
-			if m, ok := item.(map[string]any); ok {
-				id, _ := m["id"].(string)
-				name, _ := m["name"].(string)
-				if ValidGroupID(id) && name != "" {
-					nextGroups = append(nextGroups, map[string]string{"id": id, "name": name})
-				}
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.status = string(NoteFail)
+			if resp.StatusCode >= http.StatusInternalServerError {
+				c.failCount++
+				c.nextRetry = nowTime.Add(backoffDelay(c.failCount))
 			}
 		}
-		if len(nextGroups) > 0 {
-			c.groups = nextGroups
-		}
+		c.mu.Unlock()
+		return
 	}
 
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(MaxPeekBytes)))
+	if err != nil {
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.status = string(NoteFail)
+		}
+		c.mu.Unlock()
+		return
+	}
+	var (
+		snap wireSnap
+	)
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.status = string(NoteFail)
+		}
+		c.mu.Unlock()
+		return
+	}
+
+	var (
+		nextGrps = parseWireGroups(snap.Groups)
+	)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.groupEpoch {
+		return
+	}
+	var (
+		delta  = isDeltaResp(hdrMode, snap, c.hasSnap)
+		parsed = applySnap(c.shared, snap, delta)
+		ts     = now
+	)
 	{
+		if hdrColor == string(ValTrue) {
+			c.supportsColors = true
+		}
+		if hdrGroup == string(ValTrue) {
+			c.supportsGroups = true
+		}
+		if len(nextGrps) > 0 {
+			c.groups = nextGrps
+		}
 		c.shared = parsed
+		c.hasSnap = true
+		c.cursor = hdrCursor
 		c.failCount = 0
 		c.nextRetry = time.Time{}
+		c.lastSync = &ts
+		c.status = string(NoteSynced)
 	}
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.revision = etag
+	if hdrETag != "" {
+		c.revision = hdrETag
 	} else {
 		c.revision = fmt.Sprintf("rev-%d", now)
 	}
-	var (
-		ts = now
-	)
-	{
-		c.lastSync = &ts
-		c.status = "已同步"
-	}
 
-	if aq, ok := snap["account_quota"].(map[string]any); ok {
-		if bRaw, err := json.Marshal(aq); err == nil {
-			var (
-				sq aggregator.SharedQuotaState
-			)
-			if json.Unmarshal(bRaw, &sq) == nil && len(sq.Buckets) > 0 {
-				c.sharedQuota = &sq
-				_ = os.MkdirAll(c.stateDir, 0o755)
-				_ = os.WriteFile(filepath.Join(c.stateDir, SharedQuotaFile), bRaw, 0o644)
-			}
+	if len(snap.AccountQuota) > 0 {
+		var (
+			sq aggregator.SharedQuotaState
+		)
+		if json.Unmarshal(snap.AccountQuota, &sq) == nil && len(sq.Buckets) > 0 {
+			c.sharedQuota = &sq
+			_ = os.MkdirAll(c.stateDir, 0o755)
+			_ = os.WriteFile(filepath.Join(c.stateDir, SharedQuotaFile), snap.AccountQuota, 0o644)
 		}
 	}
 	_ = cat

@@ -20,11 +20,13 @@ const (
 type WireHeader string
 
 const (
-	HeaderUsage WireHeader = "X-Antigravity-Usage"
-	HeaderMatch WireHeader = "If-None-Match"
-	HeaderETag  WireHeader = "ETag"
-	HeaderColor WireHeader = "X-Antigravity-Member-Colors"
-	HeaderGroup WireHeader = "X-Antigravity-Groups"
+	HeaderUsage      WireHeader = "X-Antigravity-Usage"
+	HeaderMatch      WireHeader = "If-None-Match"
+	HeaderETag       WireHeader = "ETag"
+	HeaderColor      WireHeader = "X-Antigravity-Member-Colors"
+	HeaderGroup      WireHeader = "X-Antigravity-Groups"
+	HeaderCursor     WireHeader = "X-Antigravity-Cursor"
+	HeaderCursorMode WireHeader = "X-Antigravity-Cursor-Mode"
 )
 
 type HeaderVal string
@@ -82,75 +84,24 @@ type GroupView struct {
 	MemberColors map[string]string
 }
 
-type peekData struct {
-	Members      []json.RawMessage
-	Rows         []json.RawMessage
-	Hourly       []json.RawMessage
-	CycleSplits  []json.RawMessage
-	MemberColors map[string]string
-}
-
 type peekEntry struct {
-	Data      peekData
+	Data      snapData
 	Revision  string
+	Cursor    string
+	HasSnap   bool
 	LastSync  *int64
 	FetchedAt time.Time
 	Status    SyncNote
 }
 
-type wireGroup struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
-type wireSnap struct {
-	Members      []json.RawMessage `json:"members"`
-	Rows         []json.RawMessage `json:"rows"`
-	Hourly       []json.RawMessage `json:"hourly"`
-	CycleSplits  []json.RawMessage `json:"cycle_splits"`
-	MemberColors map[string]string `json:"member_colors"`
-	Groups       []wireGroup       `json:"groups"`
-}
-
-func emptyPeekData() peekData {
-	return peekData{
-		Members:      make([]json.RawMessage, 0),
-		Rows:         make([]json.RawMessage, 0),
-		Hourly:       make([]json.RawMessage, 0),
-		CycleSplits:  make([]json.RawMessage, 0),
-		MemberColors: make(map[string]string),
-	}
-}
-
-func toRaw(items []any) []json.RawMessage {
+func copyOwnColors(src map[string]string, member string, ownColor string) map[string]string {
 	var (
-		out = make([]json.RawMessage, 0, len(items))
+		out = copyColors(src)
 	)
-	for _, item := range items {
-		raw, err := json.Marshal(item)
-		if err != nil {
-			continue
-		}
-		out = append(out, raw)
-	}
-	return out
-}
-
-func toColors(src map[string]any, member string, ownColor string, includeOwn bool) map[string]string {
-	var (
-		out = make(map[string]string, len(src)+1)
-	)
-	for k, v := range src {
-		if s, ok := v.(string); ok && s != "" {
-			out[k] = s
-		}
-	}
-	if includeOwn {
-		if ownColor != "" {
-			out[member] = ownColor
-		} else {
-			delete(out, member)
-		}
+	if ownColor != "" {
+		out[member] = ownColor
+	} else {
+		delete(out, member)
 	}
 	return out
 }
@@ -232,18 +183,22 @@ func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string)
 	}
 
 	var (
-		disabled = c.disabled
-		baseURL  = c.baseURL
-		httpCli  = c.httpClient
-		entry    = c.peekMap[target]
-		now      = time.Now()
-		needPull = !disabled && baseURL != "" && (entry == nil || now.Sub(entry.FetchedAt) >= time.Duration(PeekTTL))
-		prevETag string
-		waitCh   chan struct{}
-		ownRun   bool
+		disabled   = c.disabled
+		baseURL    = c.baseURL
+		httpCli    = c.httpClient
+		entry      = c.peekMap[target]
+		now        = time.Now()
+		needPull   = !disabled && baseURL != "" && (entry == nil || now.Sub(entry.FetchedAt) >= time.Duration(PeekTTL))
+		prevETag   string
+		prevCursor string
+		waitCh     chan struct{}
+		ownRun     bool
 	)
 	if entry != nil {
 		prevETag = entry.Revision
+		if entry.HasSnap {
+			prevCursor = entry.Cursor
+		}
 	}
 	if needPull {
 		if c.peekFlight == nil {
@@ -261,7 +216,7 @@ func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string)
 
 	if needPull {
 		if ownRun {
-			c.fetchPeek(ctx, httpCli, target, prevETag)
+			c.fetchPeek(ctx, httpCli, target, prevETag, prevCursor)
 			c.mu.Lock()
 			if cur, ok := c.peekFlight[target]; ok && cur == waitCh {
 				delete(c.peekFlight, target)
@@ -299,11 +254,11 @@ func (c *Client) ownViewLocked(knownRev string) GroupView {
 	)
 	if knownRev == "" || knownRev != c.revision {
 		view.HasData = true
-		view.Members = toRaw(c.shared.Members)
-		view.Rows = toRaw(c.shared.Rows)
-		view.Hourly = toRaw(c.shared.Hourly)
-		view.CycleSplits = toRaw(c.shared.CycleSplits)
-		view.MemberColors = toColors(c.shared.MemberColors, member, c.profile.Color, true)
+		view.Members = c.shared.Members
+		view.Rows = c.shared.Rows
+		view.Hourly = c.shared.Hourly
+		view.CycleSplits = c.shared.CycleSplits
+		view.MemberColors = copyOwnColors(c.shared.MemberColors, member, c.profile.Color)
 	}
 	return view
 }
@@ -315,7 +270,7 @@ func (c *Client) peekViewLocked(groupID string, knownRev string) GroupView {
 		status = string(NotePeeked)
 		rev    string
 		syncTS *int64
-		data   = emptyPeekData()
+		data   = emptySnap()
 	)
 	if c.disabled {
 		status = string(NoteOff)
@@ -353,21 +308,9 @@ func (c *Client) peekViewLocked(groupID string, knownRev string) GroupView {
 	return view
 }
 
-func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID string, prevETag string) {
+func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID string, prevETag string, prevCursor string) {
 	defer httpCli.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.usageURL(groupID), nil)
-	if err != nil {
-		c.setPeekNote(groupID, NoteFail)
-		return
-	}
-	{
-		req.Header.Set(string(HeaderUsage), string(ValTrue))
-		if prevETag != "" {
-			req.Header.Set(string(HeaderMatch), prevETag)
-		}
-	}
-
-	resp, err := httpCli.Do(req)
+	resp, err := c.doUsageGet(ctx, httpCli, groupID, prevETag, prevCursor)
 	if err != nil {
 		c.log.Warningf(ctx, "只读拉取家庭组 %s 失败：%v", groupID, err)
 		if isTLSErr(err) {
@@ -377,18 +320,42 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 		}
 		return
 	}
+	if prevCursor != "" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusGone) {
+		drainBody(resp.Body)
+		c.clearPeekCursor(groupID)
+		resp, err = c.doUsageGet(ctx, httpCli, groupID, "", "")
+		if err != nil {
+			c.log.Warningf(ctx, "只读拉取家庭组 %s 回退全量失败：%v", groupID, err)
+			if isTLSErr(err) {
+				c.setPeekNote(groupID, NoteBadTLS)
+			} else {
+				c.setPeekNote(groupID, NoteFail)
+			}
+			return
+		}
+	}
 	defer drainBody(resp.Body)
 
 	var (
-		now     = time.Now()
-		nowUnix = now.UTC().Unix()
+		now       = time.Now()
+		nowUnix   = now.UTC().Unix()
+		hdrCursor = strings.TrimSpace(resp.Header.Get(string(HeaderCursor)))
+		hdrETag   = resp.Header.Get(string(HeaderETag))
 	)
 	if resp.StatusCode == http.StatusNotModified {
 		c.mu.Lock()
 		if old, ok := c.peekMap[groupID]; ok && old != nil {
-			old.FetchedAt = now
-			old.LastSync = &nowUnix
-			old.Status = NotePeeked
+			{
+				old.FetchedAt = now
+				old.LastSync = &nowUnix
+				old.Status = NotePeeked
+			}
+			if hdrCursor != "" {
+				old.Cursor = hdrCursor
+			}
+			if hdrETag != "" {
+				old.Revision = hdrETag
+			}
 		}
 		c.mu.Unlock()
 		return
@@ -418,24 +385,10 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 	}
 
 	var (
-		parsed = emptyPeekData()
-		rev    = resp.Header.Get(string(HeaderETag))
+		rev      = hdrETag
+		modeHdr  = resp.Header.Get(string(HeaderCursorMode))
+		nextGrps = parseWireGroups(snap.Groups)
 	)
-	if snap.Members != nil {
-		parsed.Members = snap.Members
-	}
-	if snap.Rows != nil {
-		parsed.Rows = snap.Rows
-	}
-	if snap.Hourly != nil {
-		parsed.Hourly = snap.Hourly
-	}
-	if snap.CycleSplits != nil {
-		parsed.CycleSplits = snap.CycleSplits
-	}
-	if snap.MemberColors != nil {
-		parsed.MemberColors = snap.MemberColors
-	}
 	if rev == "" {
 		rev = fmt.Sprintf("peek-%d", nowUnix)
 	}
@@ -445,6 +398,18 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 	if c.peekMap == nil {
 		c.peekMap = make(map[string]*peekEntry)
 	}
+	var (
+		old     = c.peekMap[groupID]
+		hasBase = old != nil && old.HasSnap
+		base    snapData
+	)
+	if hasBase {
+		base = old.Data
+	}
+	var (
+		delta  = isDeltaResp(modeHdr, snap, hasBase)
+		parsed = applySnap(base, snap, delta)
+	)
 	{
 		if resp.Header.Get(string(HeaderColor)) == string(ValTrue) {
 			c.supportsColors = true
@@ -455,24 +420,44 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 		c.peekMap[groupID] = &peekEntry{
 			Data:      parsed,
 			Revision:  rev,
+			Cursor:    hdrCursor,
+			HasSnap:   true,
 			LastSync:  &nowUnix,
 			FetchedAt: now,
 			Status:    NotePeeked,
 		}
 	}
-	if len(snap.Groups) > 0 {
-		var (
-			nextGroups = make([]map[string]string, 0, len(snap.Groups))
-		)
-		for _, gItem := range snap.Groups {
-			if ValidGroupID(gItem.ID) && gItem.Name != "" {
-				nextGroups = append(nextGroups, map[string]string{"id": gItem.ID, "name": gItem.Name})
-			}
-		}
-		if len(nextGroups) > 0 {
-			c.groups = nextGroups
+	if len(nextGrps) > 0 {
+		c.groups = nextGrps
+	}
+}
+
+func (c *Client) doUsageGet(
+	ctx context.Context,
+	httpCli *http.Client,
+	groupID string,
+	prevETag string,
+	prevCursor string,
+) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.usageURL(groupID, prevCursor), nil)
+	if err != nil {
+		return nil, err
+	}
+	{
+		req.Header.Set(string(HeaderUsage), string(ValTrue))
+		if prevETag != "" {
+			req.Header.Set(string(HeaderMatch), prevETag)
 		}
 	}
+	return httpCli.Do(req)
+}
+
+func (c *Client) clearPeekCursor(groupID string) {
+	c.mu.Lock()
+	if old, ok := c.peekMap[groupID]; ok && old != nil {
+		old.Cursor = ""
+	}
+	c.mu.Unlock()
 }
 
 func (c *Client) setPeekNote(groupID string, note SyncNote) {
@@ -485,7 +470,7 @@ func (c *Client) setPeekNote(groupID string, note SyncNote) {
 		entry = c.peekMap[groupID]
 	)
 	if entry == nil {
-		entry = &peekEntry{Data: emptyPeekData()}
+		entry = &peekEntry{Data: emptySnap()}
 		c.peekMap[groupID] = entry
 	}
 	{
