@@ -329,6 +329,7 @@ func parseTrajectoryTurns(convoID string, resp map[string]any, cat *catalog.Cata
 			ConvoID:              convoID,
 			StepIdx:              idx,
 			Timestamp:            ts.UTC().Format("2006-01-02T15:04:05.999999+00:00"),
+			ParsedAt:             ts.UTC(),
 			ModelID:              mid,
 			PromptTokensUncached: uncached,
 			CachedTokens:         cached,

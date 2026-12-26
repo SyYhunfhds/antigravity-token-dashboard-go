@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -28,7 +29,15 @@ import (
 	"github.com/samber/do/v2"
 )
 
+type memLimit int64
+
+const (
+	softMemLimit memLimit = 24 << 20
+)
+
 func main() {
+	debug.SetMemoryLimit(int64(softMemLimit))
+
 	var (
 		portFlag       int
 		intervalSec    float64
@@ -138,7 +147,7 @@ func main() {
 			log.Fatalf(ctx, "导出失败：%v", err)
 		}
 		log.Infof(ctx, "导出完成：conversations=%d export=%.2fs payload=%d bytes",
-			res.ConvoCount, res.ExportSeconds, len(res.DataJSON))
+			res.ConvoCount, res.ExportSeconds, res.PayloadBytes)
 		return
 	}
 

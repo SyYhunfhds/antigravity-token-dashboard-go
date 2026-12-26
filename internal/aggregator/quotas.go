@@ -130,12 +130,15 @@ func buildWindowQuota(
 	byModelMap := make(map[string]*modelAgg)
 
 	if !rb.Idle {
-		for _, t := range allTurns {
+		for i := range allTurns {
+			var (
+				t = &allTurns[i]
+			)
 			if t.QuotaTrack != trackID {
 				continue
 			}
-			ts, err := parseTurnTime(t.Timestamp)
-			if err != nil {
+			ts, ok := turnTime(t)
+			if !ok {
 				continue
 			}
 			if ts.Before(winStart) || ts.After(winEnd) {

@@ -8,6 +8,66 @@ import (
 	"time"
 )
 
+type timeLayout string
+
+const (
+	isoMicroLayout timeLayout = "2006-01-02T15:04:05.999999+00:00"
+)
+
+type defaultText string
+
+const (
+	textUnknown    defaultText = "unknown"
+	textMainBranch defaultText = "main"
+	textDefAgent   defaultText = "default"
+	textModelEnum  defaultText = "model_enum"
+	textSessionKey defaultText = "sessionID"
+	textFilePrefix defaultText = "file://"
+	textMdSuffix   defaultText = ".md"
+	textJSONSuffix defaultText = ".json"
+)
+
+type parseLimit int
+
+const (
+	maxSlugLen    parseLimit = 100
+	shortEnumLen  parseLimit = 3
+	shortEnumBase parseLimit = 1000
+	decimalBase   parseLimit = 10
+)
+
+type latencyBound float64
+
+const (
+	msPerSec      latencyBound = 1000.0
+	nsPerSec      latencyBound = 1e9
+	pctScale      latencyBound = 100.0
+	roundScale    latencyBound = 100.0
+	maxTTFTMs     latencyBound = 600000.0
+	maxLatencyMs  latencyBound = 1800000.0
+	zeroThreshold latencyBound = 0.0
+)
+
+type protoField int
+
+const (
+	fieldOne        protoField = 1
+	fieldTwo        protoField = 2
+	fieldThree      protoField = 3
+	fieldFour       protoField = 4
+	fieldFive       protoField = 5
+	fieldSix        protoField = 6
+	fieldSeven      protoField = 7
+	fieldEight      protoField = 8
+	fieldNine       protoField = 9
+	fieldTen        protoField = 10
+	fieldEleven     protoField = 11
+	fieldSeventeen  protoField = 17
+	fieldNineteen   protoField = 19
+	fieldTwenty     protoField = 20
+	fieldTwentySix  protoField = 26
+)
+
 var (
 	reGenModelEnum = regexp.MustCompile(`^MODEL_PLACEHOLDER_M([0-9]{1,9})$`)
 	reModelSlug    = regexp.MustCompile(`^(?:gemini|claude|gpt|orchestrator|o[1-9])(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)+$`)
@@ -16,28 +76,29 @@ var (
 
 // Turn represents a single decoded model generation turn.
 type Turn struct {
-	ConvoID              string   `json:"convo_id"`
-	StepIdx              int      `json:"step_idx"`
-	Timestamp            string   `json:"timestamp"`
-	ModelID              string   `json:"model_id"`
-	ModelName            string   `json:"model_name,omitempty"`
-	ModelSlug            string   `json:"model_slug,omitempty"`
-	QuotaTrack           string   `json:"quota_track,omitempty"`
-	PromptTokensUncached int64    `json:"prompt_tokens_uncached"`
-	CachedTokens         int64    `json:"cached_tokens"`
-	TotalInputTokens     int64    `json:"total_input_tokens"`
-	OutputTokensTotal    int64    `json:"output_tokens_total"`
-	ThinkingTokens       int64    `json:"thinking_tokens"`
-	AnswerTokens         int64    `json:"answer_tokens"`
-	CacheHitRatioPct     float64  `json:"cache_hit_ratio_pct"`
-	ResponseID           string   `json:"response_id,omitempty"`
-	AgentID              string   `json:"-"`
-	SessionID            string   `json:"-"`
-	TTFTMs               *float64 `json:"ttft_ms"`
-	LatencyMs            *float64 `json:"latency_ms"`
-	EstimatedCostUSD     *float64 `json:"estimated_cost_usd"`
-	AvoidedCostUSD       *float64 `json:"avoided_cost_usd"`
-	IsOverage            bool     `json:"is_overage"`
+	ConvoID              string    `json:"convo_id"`
+	StepIdx              int       `json:"step_idx"`
+	Timestamp            string    `json:"timestamp"`
+	ParsedAt             time.Time `json:"-"`
+	ModelID              string    `json:"model_id"`
+	ModelName            string    `json:"model_name,omitempty"`
+	ModelSlug            string    `json:"model_slug,omitempty"`
+	QuotaTrack           string    `json:"quota_track,omitempty"`
+	PromptTokensUncached int64     `json:"prompt_tokens_uncached"`
+	CachedTokens         int64     `json:"cached_tokens"`
+	TotalInputTokens     int64     `json:"total_input_tokens"`
+	OutputTokensTotal    int64     `json:"output_tokens_total"`
+	ThinkingTokens       int64     `json:"thinking_tokens"`
+	AnswerTokens         int64     `json:"answer_tokens"`
+	CacheHitRatioPct     float64   `json:"cache_hit_ratio_pct"`
+	ResponseID           string    `json:"response_id,omitempty"`
+	AgentID              string    `json:"-"`
+	SessionID            string    `json:"-"`
+	TTFTMs               *float64  `json:"ttft_ms"`
+	LatencyMs            *float64  `json:"latency_ms"`
+	EstimatedCostUSD     *float64  `json:"estimated_cost_usd"`
+	AvoidedCostUSD       *float64  `json:"avoided_cost_usd"`
+	IsOverage            bool      `json:"is_overage"`
 }
 
 // TrajectoryMeta holds decoded conversation metadata from trajectory_metadata_blob.
@@ -55,39 +116,46 @@ type TrajectoryMeta struct {
 }
 
 func ValidModelSlug(s string) bool {
-	return len(s) > 0 && len(s) <= 100 && reModelSlug.MatchString(s)
+	return len(s) > 0 && len(s) <= int(maxSlugLen) && reModelSlug.MatchString(s)
 }
 
 // ExtractGenerationModel reads the requested model ID and slug from a gen_metadata blob.
 func ExtractGenerationModel(data []byte) (string, string, bool) {
 	type pair struct{ mid, slug string }
-	models := make(map[pair]struct{})
+	var (
+		models = make(map[pair]struct{})
+	)
 
 	for _, f := range ParseWireFields(data) {
-		if f.Number != 1 || f.WireType != "bytes" {
+		if f.Number != int(fieldOne) || f.Kind != WireBytes {
 			continue
 		}
-		slugs := make(map[string]struct{})
-		enums := make(map[string]struct{})
+		var (
+			slugs = make(map[string]struct{})
+			enums = make(map[string]struct{})
+		)
 		for _, rf := range ParseWireFields(f.Bytes) {
-			if rf.WireType != "bytes" {
+			if rf.Kind != WireBytes {
 				continue
 			}
-			if rf.Number == 19 {
+			if rf.Number == int(fieldNineteen) {
 				slugs[string(rf.Bytes)] = struct{}{}
-			} else if rf.Number == 20 {
-				var k, v string
+			} else if rf.Number == int(fieldTwenty) {
+				var (
+					k string
+					v string
+				)
 				for _, kv := range ParseWireFields(rf.Bytes) {
-					if kv.WireType != "bytes" {
+					if kv.Kind != WireBytes {
 						continue
 					}
-					if kv.Number == 1 {
+					if kv.Number == int(fieldOne) {
 						k = string(kv.Bytes)
-					} else if kv.Number == 2 {
+					} else if kv.Number == int(fieldTwo) {
 						v = string(kv.Bytes)
 					}
 				}
-				if k == "model_enum" {
+				if k == string(textModelEnum) {
 					enums[v] = struct{}{}
 				}
 			}
@@ -95,20 +163,27 @@ func ExtractGenerationModel(data []byte) (string, string, bool) {
 		if len(slugs) != 1 || len(enums) != 1 {
 			continue
 		}
-		var slug, enumVal string
+		var (
+			slug    string
+			enumVal string
+		)
 		for s := range slugs {
 			slug = s
 		}
 		for e := range enums {
 			enumVal = e
 		}
-		m := reGenModelEnum.FindStringSubmatch(enumVal)
+		var (
+			m = reGenModelEnum.FindStringSubmatch(enumVal)
+		)
 		if m != nil && ValidModelSlug(slug) {
-			digits := m[1]
+			var (
+				digits = m[1]
+			)
 			num, err := strconv.Atoi(digits)
 			if err == nil {
-				if len(digits) <= 3 {
-					num += 1000
+				if len(digits) <= int(shortEnumLen) {
+					num += int(shortEnumBase)
 				}
 				models[pair{strconv.Itoa(num), slug}] = struct{}{}
 			}
@@ -124,39 +199,74 @@ func ExtractGenerationModel(data []byte) (string, string, bool) {
 	return "", "", false
 }
 
+// ExtractStepData decodes both token telemetry and wire latency in a single protobuf pass.
+func ExtractStepData(metadata []byte) *Turn {
+	if len(metadata) == 0 {
+		return nil
+	}
+	var (
+		topFields = ParseWireFields(metadata)
+		turn      = extractTurnFields(topFields)
+	)
+	if turn == nil {
+		return nil
+	}
+	ttft, lat := extractLatencyFields(topFields)
+	{
+		turn.TTFTMs = ttft
+		turn.LatencyMs = lat
+	}
+	return turn
+}
+
 // ExtractStepTelemetry decodes token usage and timestamp from steps.metadata.
 func ExtractStepTelemetry(metadata []byte) *Turn {
 	if len(metadata) == 0 {
 		return nil
 	}
-	topFields := ParseWireFields(metadata)
+	return extractTurnFields(ParseWireFields(metadata))
+}
 
-	var timestampISO string
+func extractTurnFields(topFields []WireField) *Turn {
+	var (
+		timestampISO string
+		parsedAt     time.Time
+		usageFields  []WireField
+	)
+
 	for _, f := range topFields {
-		if f.Number == 1 && f.WireType == "bytes" {
-			var sec, nanos int64
+		if f.Kind != WireBytes {
+			continue
+		}
+		if f.Number == int(fieldOne) && timestampISO == "" {
+			var (
+				sec   int64
+				nanos int64
+			)
 			for _, sf := range ParseWireFields(f.Bytes) {
-				if sf.Number == 1 && sf.WireType == "varint" {
+				if sf.Kind != WireVarint {
+					continue
+				}
+				if sf.Number == int(fieldOne) {
 					sec = int64(sf.Varint)
-				} else if sf.Number == 2 && sf.WireType == "varint" {
+				} else if sf.Number == int(fieldTwo) {
 					nanos = int64(sf.Varint)
 				}
 			}
 			if sec > 0 {
-				dt := time.Unix(sec, nanos).UTC()
-				timestampISO = dt.Format("2006-01-02T15:04:05.999999+00:00")
+				var (
+					dt = time.Unix(sec, nanos).UTC()
+				)
+				{
+					parsedAt = dt
+					timestampISO = dt.Format(string(isoMicroLayout))
+				}
 			}
-			break
+		} else if f.Number == int(fieldNine) && len(usageFields) == 0 {
+			usageFields = ParseWireFields(f.Bytes)
 		}
 	}
 
-	var usageFields []WireField
-	for _, f := range topFields {
-		if f.Number == 9 && f.WireType == "bytes" {
-			usageFields = ParseWireFields(f.Bytes)
-			break
-		}
-	}
 	if len(usageFields) == 0 {
 		return nil
 	}
@@ -176,57 +286,73 @@ func ExtractStepTelemetry(metadata []byte) *Turn {
 
 	for _, sf := range usageFields {
 		switch {
-		case sf.Number == 1 && sf.WireType == "varint":
+		case sf.Number == int(fieldOne) && sf.Kind == WireVarint:
 			modelID = sf.Varint
 			hasModelID = true
-		case sf.Number == 2 && sf.WireType == "varint":
+		case sf.Number == int(fieldTwo) && sf.Kind == WireVarint:
 			uncachedPrompt = int64(sf.Varint)
-		case sf.Number == 3 && sf.WireType == "varint":
+		case sf.Number == int(fieldThree) && sf.Kind == WireVarint:
 			totalOutput = int64(sf.Varint)
-		case sf.Number == 5 && sf.WireType == "varint":
+		case sf.Number == int(fieldFive) && sf.Kind == WireVarint:
 			cachedPrompt = int64(sf.Varint)
-		case sf.Number == 7 && sf.WireType == "bytes":
+		case sf.Number == int(fieldSeven) && sf.Kind == WireBytes:
 			agentID = string(sf.Bytes)
-		case sf.Number == 8 && sf.WireType == "bytes":
-			sub8 := make(map[int][]byte)
+		case sf.Number == int(fieldEight) && sf.Kind == WireBytes:
+			var (
+				sub1    []byte
+				sub2    []byte
+				hasSub1 bool
+				hasSub2 bool
+			)
 			for _, s8 := range ParseWireFields(sf.Bytes) {
-				if s8.WireType == "bytes" {
-					sub8[s8.Number] = s8.Bytes
+				if s8.Kind != WireBytes {
+					continue
+				}
+				if s8.Number == int(fieldOne) {
+					sub1 = s8.Bytes
+					hasSub1 = true
+				} else if s8.Number == int(fieldTwo) {
+					sub2 = s8.Bytes
+					hasSub2 = true
 				}
 			}
-			if v, ok := sub8[2]; ok {
-				sessionID = string(v)
-			} else if v, ok := sub8[1]; ok && string(v) != "sessionID" {
-				sessionID = string(v)
+			if hasSub2 {
+				sessionID = string(sub2)
+			} else if hasSub1 && string(sub1) != string(textSessionKey) {
+				sessionID = string(sub1)
 			} else {
-				cleaned := reControlChars.ReplaceAllString(string(sf.Bytes), "")
-				sessionID = strings.TrimSpace(strings.ReplaceAll(cleaned, "sessionID", ""))
+				var (
+					cleaned = reControlChars.ReplaceAllString(string(sf.Bytes), "")
+				)
+				sessionID = strings.TrimSpace(strings.ReplaceAll(cleaned, string(textSessionKey), ""))
 			}
-		case sf.Number == 9 && sf.WireType == "varint":
+		case sf.Number == int(fieldNine) && sf.Kind == WireVarint:
 			thinkingTokens = int64(sf.Varint)
-		case sf.Number == 10 && sf.WireType == "varint":
+		case sf.Number == int(fieldTen) && sf.Kind == WireVarint:
 			answerTokens = int64(sf.Varint)
-		case sf.Number == 11 && sf.WireType == "bytes":
+		case sf.Number == int(fieldEleven) && sf.Kind == WireBytes:
 			responseID = string(sf.Bytes)
 		}
 	}
 
-	totalInput := uncachedPrompt + cachedPrompt
-	cacheHitPct := 0.0
+	var (
+		totalInput  = uncachedPrompt + cachedPrompt
+		cacheHitPct = float64(zeroThreshold)
+		midStr      = string(textUnknown)
+	)
 	if totalInput > 0 {
-		cacheHitPct = math.Round((float64(cachedPrompt)/float64(totalInput)*100.0)*100) / 100
+		cacheHitPct = math.Round((float64(cachedPrompt)/float64(totalInput)*float64(pctScale))*float64(roundScale)) / float64(roundScale)
 	}
 	if answerTokens == 0 && totalOutput >= thinkingTokens {
 		answerTokens = totalOutput - thinkingTokens
 	}
-
-	midStr := "unknown"
 	if hasModelID {
-		midStr = strconv.FormatUint(modelID, 10)
+		midStr = strconv.FormatUint(modelID, int(decimalBase))
 	}
 
 	return &Turn{
 		Timestamp:            timestampISO,
+		ParsedAt:             parsedAt,
 		ModelID:              midStr,
 		PromptTokensUncached: uncachedPrompt,
 		CachedTokens:         cachedPrompt,
@@ -245,18 +371,24 @@ func parseTimestampField(b []byte) (float64, bool) {
 	if len(b) == 0 {
 		return 0, false
 	}
-	var sec, nanos uint64
-	var hasSec bool
+	var (
+		sec    uint64
+		nanos  uint64
+		hasSec bool
+	)
 	for _, sf := range ParseWireFields(b) {
-		if sf.Number == 1 && sf.WireType == "varint" {
+		if sf.Kind != WireVarint {
+			continue
+		}
+		if sf.Number == int(fieldOne) {
 			sec = sf.Varint
 			hasSec = true
-		} else if sf.Number == 2 && sf.WireType == "varint" {
+		} else if sf.Number == int(fieldTwo) {
 			nanos = sf.Varint
 		}
 	}
 	if hasSec || nanos > 0 {
-		return float64(sec) + float64(nanos)/1e9, true
+		return float64(sec) + float64(nanos)/float64(nsPerSec), true
 	}
 	return 0, false
 }
@@ -266,39 +398,43 @@ func ExtractWireLatencyMs(raw []byte) (*float64, *float64) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
+	return extractLatencyFields(ParseWireFields(raw))
+}
+
+func extractLatencyFields(topFields []WireField) (*float64, *float64) {
 	var (
 		hasCreated, hasReq, hasFirst, hasDone bool
 		tCreated, tReq, tFirst, tDone         float64
 		f26                                   []float64
 	)
 
-	for _, f := range ParseWireFields(raw) {
-		if f.WireType != "bytes" {
+	for _, f := range topFields {
+		if f.Kind != WireBytes {
 			continue
 		}
 		switch f.Number {
-		case 1:
+		case int(fieldOne):
 			tCreated, hasCreated = parseTimestampField(f.Bytes)
-		case 6:
+		case int(fieldSix):
 			tReq, hasReq = parseTimestampField(f.Bytes)
-		case 7:
+		case int(fieldSeven):
 			tFirst, hasFirst = parseTimestampField(f.Bytes)
-		case 8:
+		case int(fieldEight):
 			tDone, hasDone = parseTimestampField(f.Bytes)
-		case 26:
-			if ts, ok := parseTimestampField(f.Bytes); ok && ts > 0 {
+		case int(fieldTwentySix):
+			if ts, ok := parseTimestampField(f.Bytes); ok && ts > float64(zeroThreshold) {
 				f26 = append(f26, ts)
 			} else {
 				for _, sf := range ParseWireFields(f.Bytes) {
-					if sf.WireType != "bytes" {
+					if sf.Kind != WireBytes {
 						continue
 					}
-					if tsSub, ok := parseTimestampField(sf.Bytes); ok && tsSub > 0 {
+					if tsSub, ok := parseTimestampField(sf.Bytes); ok && tsSub > float64(zeroThreshold) {
 						f26 = append(f26, tsSub)
 					} else {
 						for _, ssf := range ParseWireFields(sf.Bytes) {
-							if ssf.WireType == "bytes" {
-								if tsNested, ok := parseTimestampField(ssf.Bytes); ok && tsNested > 0 {
+							if ssf.Kind == WireBytes {
+								if tsNested, ok := parseTimestampField(ssf.Bytes); ok && tsNested > float64(zeroThreshold) {
 									f26 = append(f26, tsNested)
 								}
 							}
@@ -309,8 +445,10 @@ func ExtractWireLatencyMs(raw []byte) (*float64, *float64) {
 		}
 	}
 
-	var req float64
-	hasReqFinal := false
+	var (
+		req         float64
+		hasReqFinal bool
+	)
 	if hasReq {
 		req = tReq
 		hasReqFinal = true
@@ -319,52 +457,68 @@ func ExtractWireLatencyMs(raw []byte) (*float64, *float64) {
 		hasReqFinal = true
 	}
 
-	var validF26 []float64
+	var (
+		first         = tFirst
+		hasFirstFinal = hasFirst
+		done          = tDone
+		hasDoneFinal  = hasDone
+		minF26        float64
+		maxF26        float64
+		hasValidF26   bool
+	)
 	for _, ts := range f26 {
-		if !hasReqFinal || ts >= req {
-			validF26 = append(validF26, ts)
+		if hasReqFinal && ts < req {
+			continue
+		}
+		if !hasValidF26 {
+			minF26 = ts
+			maxF26 = ts
+			hasValidF26 = true
+		} else {
+			if ts < minF26 {
+				minF26 = ts
+			}
+			if ts > maxF26 {
+				maxF26 = ts
+			}
 		}
 	}
 
-	first, hasFirstFinal := tFirst, hasFirst
-	if !hasFirstFinal && len(validF26) > 0 {
-		m := validF26[0]
-		for _, v := range validF26[1:] {
-			if v < m {
-				m = v
-			}
+	if hasValidF26 {
+		if !hasFirstFinal {
+			first = minF26
+			hasFirstFinal = true
 		}
-		first = m
-		hasFirstFinal = true
-	}
-
-	done, hasDoneFinal := tDone, hasDone
-	if len(validF26) > 0 {
-		m := validF26[0]
-		for _, v := range validF26[1:] {
-			if v > m {
-				m = v
-			}
-		}
-		if !hasDoneFinal || m > done {
-			done = m
+		if !hasDoneFinal || maxF26 > done {
+			done = maxF26
 			hasDoneFinal = true
 		}
 	}
 
-	var ttftMs, latencyMs *float64
+	var (
+		ttftMs    *float64
+		latencyMs *float64
+	)
 	if hasReqFinal {
 		if hasFirstFinal {
-			diff := (first - req) * 1000.0
-			if diff > 0 && diff < 600000.0 {
-				v := math.Round(diff*100) / 100
+			var (
+				diff = (first - req) * float64(msPerSec)
+			)
+			if diff > float64(zeroThreshold) && diff < float64(maxTTFTMs) {
+				var (
+					v = math.Round(diff*float64(roundScale)) / float64(roundScale)
+				)
 				ttftMs = &v
 			}
 		}
 		if hasDoneFinal {
-			diff := (done - req) * 1000.0
-			if diff > 0 && diff < 1800000.0 {
-				v := math.Round(diff*100) / 100
+			var (
+				diff = (done - req) * float64(msPerSec)
+			)
+			if diff > float64(zeroThreshold) && diff < float64(maxLatencyMs) {
+				var (
+					v = math.Round(diff*float64(roundScale)) / float64(roundScale)
+				)
 				latencyMs = &v
 			}
 		}
@@ -374,27 +528,31 @@ func ExtractWireLatencyMs(raw []byte) (*float64, *float64) {
 
 // ExtractTrajectoryMetadata decodes trajectory_metadata_blob.
 func ExtractTrajectoryMetadata(raw []byte) TrajectoryMeta {
-	meta := TrajectoryMeta{
-		GitBranch: "main",
-		AgentName: "default",
-	}
+	var (
+		meta = TrajectoryMeta{
+			GitBranch: string(textMainBranch),
+			AgentName: string(textDefAgent),
+		}
+	)
 	if len(raw) == 0 {
 		return meta
 	}
 
-	fMap := make(map[int]WireField)
+	var (
+		fMap = make(map[int]WireField)
+	)
 	for _, f := range ParseWireFields(raw) {
 		fMap[f.Number] = f
 	}
 
-	if f, ok := fMap[1]; ok && f.WireType == "bytes" {
+	if f, ok := fMap[int(fieldOne)]; ok && f.Kind == WireBytes {
 		for _, sf := range ParseWireFields(f.Bytes) {
-			if sf.WireType != "bytes" {
+			if sf.Kind != WireBytes {
 				continue
 			}
-			if sf.Number == 1 {
+			if sf.Number == int(fieldOne) {
 				meta.RawWorkspaceURI = strings.TrimSpace(string(sf.Bytes))
-			} else if sf.Number == 4 {
+			} else if sf.Number == int(fieldFour) {
 				if br := strings.TrimSpace(string(sf.Bytes)); br != "" {
 					meta.GitBranch = br
 				}
@@ -402,54 +560,56 @@ func ExtractTrajectoryMetadata(raw []byte) TrajectoryMeta {
 		}
 	}
 	if meta.RawWorkspaceURI == "" {
-		if f, ok := fMap[7]; ok && f.WireType == "bytes" {
+		if f, ok := fMap[int(fieldSeven)]; ok && f.Kind == WireBytes {
 			meta.RawWorkspaceURI = strings.TrimSpace(string(f.Bytes))
 		}
 	}
-	if f, ok := fMap[6]; ok && f.WireType == "bytes" {
+	if f, ok := fMap[int(fieldSix)]; ok && f.Kind == WireBytes {
 		meta.ConvoID = strings.TrimSpace(string(f.Bytes))
 	}
-	if f, ok := fMap[17]; ok && f.WireType == "varint" && f.Varint == 1 {
+	if f, ok := fMap[int(fieldSeventeen)]; ok && f.Kind == WireVarint && f.Varint == 1 {
 		meta.IsSubagent = true
 	}
-	if f, ok := fMap[5]; ok && f.WireType == "bytes" {
+	if f, ok := fMap[int(fieldFive)]; ok && f.Kind == WireBytes {
 		meta.ParentConvoID = strings.TrimSpace(string(f.Bytes))
 	}
-	if f, ok := fMap[8]; ok && f.WireType == "bytes" {
+	if f, ok := fMap[int(fieldEight)]; ok && f.Kind == WireBytes {
 		for _, sf := range ParseWireFields(f.Bytes) {
-			if sf.WireType != "bytes" {
+			if sf.Kind != WireBytes {
 				continue
 			}
-			if sf.Number == 1 {
+			if sf.Number == int(fieldOne) {
 				meta.SubagentType = strings.TrimSpace(string(sf.Bytes))
-			} else if sf.Number == 2 {
+			} else if sf.Number == int(fieldTwo) {
 				meta.SubagentRole = strings.TrimSpace(string(sf.Bytes))
 			}
 		}
 	}
-	if f, ok := fMap[4]; ok && f.WireType == "bytes" {
+	if f, ok := fMap[int(fieldFour)]; ok && f.Kind == WireBytes {
 		for _, sf := range ParseWireFields(f.Bytes) {
-			if sf.WireType != "bytes" {
+			if sf.Kind != WireBytes {
 				continue
 			}
-			if sf.Number == 1 {
+			if sf.Number == int(fieldOne) {
 				if an := strings.TrimSpace(string(sf.Bytes)); an != "" {
 					meta.AgentName = an
 				}
-			} else if sf.Number == 8 {
+			} else if sf.Number == int(fieldEight) {
 				meta.AgentDescription = strings.TrimSpace(string(sf.Bytes))
 			}
 		}
 	}
-	if f, ok := fMap[10]; ok && f.WireType == "bytes" {
+	if f, ok := fMap[int(fieldTen)]; ok && f.Kind == WireBytes {
 		for _, sf := range ParseWireFields(f.Bytes) {
-			if sf.WireType != "bytes" {
+			if sf.Kind != WireBytes {
 				continue
 			}
 			for _, ssf := range ParseWireFields(sf.Bytes) {
-				if ssf.WireType == "bytes" {
-					s := string(ssf.Bytes)
-					if strings.HasPrefix(s, "file://") || strings.HasSuffix(s, ".md") || strings.HasSuffix(s, ".json") {
+				if ssf.Kind == WireBytes {
+					var (
+						s = string(ssf.Bytes)
+					)
+					if strings.HasPrefix(s, string(textFilePrefix)) || strings.HasSuffix(s, string(textMdSuffix)) || strings.HasSuffix(s, string(textJSONSuffix)) {
 						meta.AgentConfigURI = strings.TrimSpace(s)
 						break
 					}

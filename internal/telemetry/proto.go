@@ -1,102 +1,167 @@
 package telemetry
 
+// WireKind identifies a protobuf wire type without heap string comparisons.
+type WireKind uint8
+
+const (
+	WireVarint WireKind = iota + 1
+	WireFixed64
+	WireBytes
+	WireFixed32
+)
+
+type wireMask byte
+
+const (
+	maskPayload wireMask = 0x7F
+	maskMore    wireMask = 0x80
+)
+
+type wireShift uint
+
+const (
+	shiftStep  wireShift = 7
+	shiftLimit wireShift = 64
+	shiftField wireShift = 3
+)
+
+type wireCode uint64
+
+const (
+	codeMask    wireCode = 0x7
+	codeVarint  wireCode = 0
+	codeFixed64 wireCode = 1
+	codeBytes   wireCode = 2
+	codeFixed32 wireCode = 5
+)
+
+type fixedSize int
+
+const (
+	sizeFixed64 fixedSize = 8
+	sizeFixed32 fixedSize = 4
+	initFields  fixedSize = 12
+)
+
 // WireField represents a decoded protobuf wire field without compiled .proto stubs.
 type WireField struct {
-	Number   int
-	WireType string // "varint", "fixed64", "bytes", "fixed32"
-	Varint   uint64
-	Bytes    []byte
+	Number int
+	Kind   WireKind
+	Varint uint64
+	Bytes  []byte
 }
 
 // ParseWireFields decodes a raw protobuf byte stream into wire fields.
 func ParseWireFields(b []byte) []WireField {
-	var fields []WireField
-	i := 0
-	n := len(b)
+	var (
+		fields = make([]WireField, 0, int(initFields))
+		idx    = 0
+		total  = len(b)
+	)
 
-	for i < n {
-		var key uint64
-		var shift uint
+	for idx < total {
+		var (
+			key   uint64
+			shift wireShift
+		)
 		for {
-			if i >= n {
+			if idx >= total {
 				return fields
 			}
-			by := b[i]
-			i++
-			key |= uint64(by&0x7F) << shift
-			shift += 7
-			if by&0x80 == 0 {
+			var (
+				by = b[idx]
+			)
+			idx++
+			key |= uint64(by&byte(maskPayload)) << shift
+			shift += shiftStep
+			if by&byte(maskMore) == 0 {
 				break
 			}
-			if shift >= 64 {
+			if shift >= shiftLimit {
 				return fields
 			}
 		}
 
-		fieldNum := int(key >> 3)
-		wireType := key & 0x7
+		var (
+			fieldNum = int(key >> shiftField)
+			wireType = wireCode(key & uint64(codeMask))
+		)
 
 		switch wireType {
-		case 0: // Varint
-			var val uint64
+		case codeVarint:
+			var (
+				val uint64
+			)
 			shift = 0
 			for {
-				if i >= n {
+				if idx >= total {
 					return fields
 				}
-				by := b[i]
-				i++
-				val |= uint64(by&0x7F) << shift
-				shift += 7
-				if by&0x80 == 0 {
+				var (
+					by = b[idx]
+				)
+				idx++
+				val |= uint64(by&byte(maskPayload)) << shift
+				shift += shiftStep
+				if by&byte(maskMore) == 0 {
 					break
 				}
-				if shift >= 64 {
+				if shift >= shiftLimit {
 					return fields
 				}
 			}
-			fields = append(fields, WireField{Number: fieldNum, WireType: "varint", Varint: val})
+			fields = append(fields, WireField{Number: fieldNum, Kind: WireVarint, Varint: val})
 
-		case 1: // 64-bit
-			if i+8 > n {
+		case codeFixed64:
+			if idx+int(sizeFixed64) > total {
 				return fields
 			}
-			val := b[i : i+8]
-			i += 8
-			fields = append(fields, WireField{Number: fieldNum, WireType: "fixed64", Bytes: val})
+			var (
+				val = b[idx : idx+int(sizeFixed64)]
+			)
+			idx += int(sizeFixed64)
+			fields = append(fields, WireField{Number: fieldNum, Kind: WireFixed64, Bytes: val})
 
-		case 2: // Length-delimited
-			var strLen uint64
+		case codeBytes:
+			var (
+				strLen uint64
+			)
 			shift = 0
 			for {
-				if i >= n {
+				if idx >= total {
 					return fields
 				}
-				by := b[i]
-				i++
-				strLen |= uint64(by&0x7F) << shift
-				shift += 7
-				if by&0x80 == 0 {
+				var (
+					by = b[idx]
+				)
+				idx++
+				strLen |= uint64(by&byte(maskPayload)) << shift
+				shift += shiftStep
+				if by&byte(maskMore) == 0 {
 					break
 				}
-				if shift >= 64 {
+				if shift >= shiftLimit {
 					return fields
 				}
 			}
-			if strLen > uint64(n-i) {
+			if strLen > uint64(total-idx) {
 				return fields
 			}
-			val := b[i : i+int(strLen)]
-			i += int(strLen)
-			fields = append(fields, WireField{Number: fieldNum, WireType: "bytes", Bytes: val})
+			var (
+				val = b[idx : idx+int(strLen)]
+			)
+			idx += int(strLen)
+			fields = append(fields, WireField{Number: fieldNum, Kind: WireBytes, Bytes: val})
 
-		case 5: // 32-bit
-			if i+4 > n {
+		case codeFixed32:
+			if idx+int(sizeFixed32) > total {
 				return fields
 			}
-			val := b[i : i+4]
-			i += 4
-			fields = append(fields, WireField{Number: fieldNum, WireType: "fixed32", Bytes: val})
+			var (
+				val = b[idx : idx+int(sizeFixed32)]
+			)
+			idx += int(sizeFixed32)
+			fields = append(fields, WireField{Number: fieldNum, Kind: WireFixed32, Bytes: val})
 
 		default:
 			return fields

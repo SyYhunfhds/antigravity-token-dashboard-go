@@ -2,8 +2,13 @@ package syncer
 
 import (
 	"context"
+	"crypto/sha256"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +22,44 @@ import (
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/os/glog"
 	"github.com/samber/do/v2"
+)
+
+type schedWait time.Duration
+
+const (
+	defInterval  schedWait = schedWait(60 * time.Second)
+	defMinGap    schedWait = schedWait(3 * time.Second)
+	forceMinWait schedWait = schedWait(5 * time.Second)
+	minReloadGap schedWait = schedWait(5 * time.Second)
+)
+
+type filePerm os.FileMode
+
+const (
+	dirMode  filePerm = 0o755
+	fileMode filePerm = 0o644
+)
+
+type assetFile string
+
+const (
+	fileDataJS    assetFile = "data.js"
+	fileTurnsJS   assetFile = "turns.js"
+	fileMetaJS    assetFile = "meta.js"
+	fileDataJSON  assetFile = "data.json"
+	fileMetaJSON  assetFile = "meta.json"
+	fileTurnsJSON assetFile = "turns.json"
+	tmpSuffix     assetFile = ".tmp"
+)
+
+type digestConst int
+
+const (
+	wakeCap    digestConst = 1
+	fracScale  digestConst = 1000000
+	intBase    digestConst = 10
+	floatPrec  digestConst = 6
+	floatBits  digestConst = 64
 )
 
 // Options configures the background telemetry sync scheduler.
@@ -38,6 +81,8 @@ type Scheduler struct {
 
 	mu           sync.RWMutex
 	latest       *aggregator.ExportResult
+	lastDigest   [32]byte
+	hasDigest    bool
 	inProgress   bool
 	queued       bool
 	lastStarted  time.Time
@@ -89,10 +134,10 @@ func NewScheduler(
 	log *glog.Logger,
 ) *Scheduler {
 	if opts.Interval <= 0 {
-		opts.Interval = 60 * time.Second
+		opts.Interval = time.Duration(defInterval)
 	}
 	if opts.MinGap <= 0 {
-		opts.MinGap = 3 * time.Second
+		opts.MinGap = time.Duration(defMinGap)
 	}
 	if trajClient == nil {
 		trajClient = rpc.NewTrajectoryClient()
@@ -106,7 +151,7 @@ func NewScheduler(
 		cat:        cat,
 		trajClient: trajClient,
 		teamClient: teamClient,
-		wakeCh:     make(chan struct{}, 1),
+		wakeCh:     make(chan struct{}, int(wakeCap)),
 	}
 }
 
@@ -131,12 +176,18 @@ func (s *Scheduler) statusLocked() map[string]any {
 }
 
 func (s *Scheduler) Request(force bool) map[string]any {
+	if force && s.teamClient != nil {
+		s.teamClient.ResetBackoff()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := time.Now()
+	var (
+		now = time.Now()
+	)
 	if s.inProgress {
-		if force && now.Sub(s.lastStarted) >= 5*time.Second {
+		if force && now.Sub(s.lastStarted) >= time.Duration(forceMinWait) {
 			s.queued = true
 			s.signalWake()
 		}
@@ -145,8 +196,10 @@ func (s *Scheduler) Request(force bool) map[string]any {
 	if !force && !s.lastFinished.IsZero() && now.Sub(s.lastFinished) < s.opts.MinGap {
 		return s.statusLocked()
 	}
-	s.queued = true
-	s.signalWake()
+	{
+		s.queued = true
+		s.signalWake()
+	}
 	return s.statusLocked()
 }
 
@@ -160,94 +213,248 @@ func (s *Scheduler) signalWake() {
 // UpdateSettings hot-reloads the sync interval and Antigravity data directory.
 func (s *Scheduler) UpdateSettings(interval time.Duration, antigravityDir string) {
 	s.mu.Lock()
-	if interval >= 5*time.Second {
+	if interval >= time.Duration(minReloadGap) {
 		s.opts.Interval = interval
 	}
-	s.opts.AntigravityDir = config.EffectiveAntigravityDir(antigravityDir)
+	{
+		s.opts.AntigravityDir = config.EffectiveAntigravityDir(antigravityDir)
+		s.hasDigest = false
+	}
 	s.mu.Unlock()
 	s.signalWake()
 }
 
-// RunOnce executes one full telemetry scan, RPC supplement, aggregation, and optional disk write.
+func writeQuotaDigest(w func(string), key string, b *rpc.QuotaBucket) {
+	if b == nil {
+		w(key + ":nil;")
+		return
+	}
+	var (
+		frac = int64(math.Round(b.RemainingFraction * float64(fracScale)))
+	)
+	w(key + ":" + strconv.FormatInt(frac, int(intBase)) + ":" + b.ResetTime + ";")
+}
+
+func calcSyncDigest(
+	loaded []telemetry.LoadedConvo,
+	supp []rpc.SupplementedSession,
+	liveQuota *rpc.LiveQuotaSummary,
+	sharedQuota *aggregator.SharedQuotaState,
+) [32]byte {
+	var (
+		h     = sha256.New()
+		write = func(s string) {
+			_, _ = h.Write([]byte(s))
+		}
+	)
+
+	for _, item := range loaded {
+		write(item.Meta.ConvoID)
+		write("|")
+		write(item.Meta.DBPath)
+		write("|")
+		write(strconv.FormatFloat(item.Meta.LastModified, 'f', int(floatPrec), int(floatBits)))
+		write("|")
+		write(strconv.FormatInt(item.Meta.SizeBytes, int(intBase)))
+		write("|")
+		write(item.Meta.Title)
+		write("|")
+		write(item.Meta.WorkspaceName)
+		write("|")
+		write(strconv.Itoa(len(item.Turns)))
+		write("\n")
+	}
+
+	write("---supp---\n")
+	for _, item := range supp {
+		var (
+			lastTS string
+		)
+		if len(item.Turns) > 0 {
+			lastTS = item.Turns[len(item.Turns)-1].Timestamp
+		}
+		write(item.Meta.ConvoID)
+		write("|")
+		write(strconv.Itoa(len(item.Turns)))
+		write("|")
+		write(lastTS)
+		write("\n")
+	}
+
+	write("---live---\n")
+	if liveQuota != nil && liveQuota.Available {
+		write("1|")
+		writeQuotaDigest(write, "gw", liveQuota.GeminiWeekly)
+		writeQuotaDigest(write, "g5", liveQuota.Gemini5h)
+		writeQuotaDigest(write, "cw", liveQuota.ClaudeWeekly)
+		writeQuotaDigest(write, "c5", liveQuota.Claude5h)
+	} else {
+		write("0\n")
+	}
+
+	write("---shared---\n")
+	if sharedQuota != nil && len(sharedQuota.Buckets) > 0 {
+		write(strconv.FormatInt(sharedQuota.UpdatedAt, int(intBase)))
+		write("|")
+		var (
+			keys = make([]string, 0, len(sharedQuota.Buckets))
+		)
+		for k := range sharedQuota.Buckets {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			var (
+				b    = sharedQuota.Buckets[k]
+				frac = int64(math.Round(b.RemainingFraction * float64(fracScale)))
+			)
+			write(k + ":" + strconv.FormatInt(frac, int(intBase)) + ":" + b.ResetTime + ";")
+		}
+	}
+
+	var (
+		sum [32]byte
+	)
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+// RunOnce executes one telemetry scan, RPC supplement, change-detected aggregation, and optional disk write.
 func (s *Scheduler) RunOnce() (*aggregator.ExportResult, error) {
-	started := time.Now()
+	var (
+		started = time.Now()
+		changed = false
+	)
 	s.mu.Lock()
-	s.queued = false
-	s.inProgress = true
-	s.lastStarted = started
+	{
+		s.queued = false
+		s.inProgress = true
+		s.lastStarted = started
+	}
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		s.inProgress = false
-		s.lastFinished = time.Now()
-		s.revision++
+		{
+			s.inProgress = false
+			s.lastFinished = time.Now()
+			if changed {
+				s.revision++
+			}
+		}
 		s.mu.Unlock()
 	}()
 
 	s.mu.RLock()
-	agDir := s.opts.AntigravityDir
-	extraDirs := s.opts.ExtraDirs
-	outputDir := s.opts.OutputDir
+	var (
+		agDir     = s.opts.AntigravityDir
+		extraDirs = s.opts.ExtraDirs
+		outputDir = s.opts.OutputDir
+		prevRes   = s.latest
+		prevHash  = s.lastDigest
+		hasHash   = s.hasDigest
+	)
 	s.mu.RUnlock()
 
-	// 1. Discover local SQLite conversations
-	convos, discoverErr := telemetry.DiscoverAllConversations(agDir, extraDirs)
-	localIDs := make(map[string]bool, len(convos))
-	var sessions []aggregator.SessionInput
-
+	// 1. Discover & load local SQLite conversations using (path, mtime, size) cache + streaming SQLite
+	loaded, parsedCount, discoverErr := telemetry.LoadAllConversations(agDir, extraDirs)
+	var (
+		localIDs = make(map[string]bool, len(loaded))
+	)
 	if discoverErr == nil {
-		for _, meta := range convos {
-			turns, err := telemetry.ReadConversationTurns(meta.DBPath)
-			if err != nil || len(turns) == 0 {
+		for _, item := range loaded {
+			if len(item.Turns) == 0 {
 				continue
 			}
-			localIDs[strings.ToLower(meta.ConvoID)] = true
-			sessions = append(sessions, aggregator.SessionInput{
-				Meta:  meta,
-				Turns: turns,
-			})
+			localIDs[strings.ToLower(item.Meta.ConvoID)] = true
 		}
 	}
 
 	// 2. Query live Language Server RPC quota + supplement missing sessions
 	liveQuota, endpoints := rpc.FetchLiveQuotaSummary(agDir, extraDirs)
+	var (
+		supp []rpc.SupplementedSession
+	)
 	if len(endpoints) > 0 {
-		supp := s.trajClient.Supplement(endpoints, localIDs, s.cat)
-		for _, item := range supp {
+		supp = s.trajClient.Supplement(endpoints, localIDs, s.cat)
+	}
+	rpc.CloseIdle()
+
+	var (
+		sharedQuota *aggregator.SharedQuotaState
+	)
+	if s.teamClient != nil {
+		sharedQuota = s.teamClient.SharedQuota()
+	}
+
+	// 3. Change-detection short-circuit: skip full JSON rebuild when inputs are identical
+	var (
+		digest = calcSyncDigest(loaded, supp, liveQuota, sharedQuota)
+	)
+	if prevRes != nil && hasHash && digest == prevHash && outputDir == "" {
+		if s.teamClient != nil {
+			s.teamClient.Sync(nil, liveQuota, s.cat)
+		}
+		return prevRes, nil
+	}
+
+	var (
+		sessions = make([]aggregator.SessionInput, 0, len(loaded)+len(supp))
+	)
+	if discoverErr == nil {
+		for _, item := range loaded {
+			if len(item.Turns) == 0 {
+				continue
+			}
 			sessions = append(sessions, aggregator.SessionInput{
 				Meta:  item.Meta,
 				Turns: item.Turns,
 			})
 		}
 	}
-	rpc.CloseIdle()
-
-	var sharedQuota *aggregator.SharedQuotaState
-	if s.teamClient != nil {
-		sharedQuota = s.teamClient.SharedQuota()
+	for _, item := range supp {
+		sessions = append(sessions, aggregator.SessionInput{
+			Meta:  item.Meta,
+			Turns: item.Turns,
+		})
 	}
 
-	// 3. Aggregate into exact dashboard JS/JSON payloads
-	res, err := aggregator.BuildExport(sessions, liveQuota, sharedQuota, s.cat, started)
+	// 4. Aggregate into deduplicated dashboard JS/JSON payloads
+	res, turnsByConvo, err := aggregator.BuildExport(sessions, liveQuota, sharedQuota, s.cat, started)
 	if err != nil {
 		return nil, err
 	}
+	changed = true
 
 	s.mu.Lock()
-	s.latest = res
+	{
+		s.latest = res
+		s.lastDigest = digest
+		s.hasDigest = true
+	}
 	s.mu.Unlock()
 
-	// 4. Optional disk output (for --once or side-by-side comparison)
+	// 5. Optional disk output (for --once or side-by-side comparison)
 	if outputDir != "" {
 		if err := writeOutputs(outputDir, res); err != nil {
 			s.log.Errorf(context.Background(), "写入导出目录失败: %v", err)
 		}
 	}
 
-	// 5. Team usage sync (best-effort)
+	// 6. Team usage sync (best-effort) — consume turnsByConvo then release immediately
 	if s.teamClient != nil {
-		s.teamClient.Sync(res.TurnsByConvo, liveQuota, s.cat)
+		s.teamClient.Sync(turnsByConvo, liveQuota, s.cat)
+	}
+	{
+		turnsByConvo = nil
+		sessions = nil
+		loaded = nil
+		supp = nil
+	}
+
+	// 7. Return cold-start / heavy-parse scratch buffers to the OS only when DBs were parsed
+	if parsedCount > 0 {
+		debug.FreeOSMemory()
 	}
 
 	return res, nil
@@ -265,9 +472,13 @@ func (s *Scheduler) StartLoop(ctx context.Context) {
 		}
 
 		s.mu.RLock()
-		interval := s.opts.Interval
+		var (
+			interval = s.opts.Interval
+		)
 		s.mu.RUnlock()
-		timer := time.NewTimer(interval)
+		var (
+			timer = time.NewTimer(interval)
+		)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -275,9 +486,10 @@ func (s *Scheduler) StartLoop(ctx context.Context) {
 		case <-timer.C:
 		case <-s.wakeCh:
 			timer.Stop()
-			// Respect MinGap cooldown
 			s.mu.RLock()
-			elapsed := time.Since(s.lastFinished)
+			var (
+				elapsed = time.Since(s.lastFinished)
+			)
 			s.mu.RUnlock()
 			if elapsed < s.opts.MinGap {
 				select {
@@ -291,19 +503,25 @@ func (s *Scheduler) StartLoop(ctx context.Context) {
 }
 
 func writeOutputs(dir string, res *aggregator.ExportResult) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, os.FileMode(dirMode)); err != nil {
 		return err
 	}
-	files := map[string][]byte{
-		"data.js":    res.DataJS,
-		"turns.js":   res.TurnsJS,
-		"meta.js":    res.MetaJS,
-		"data.json":  res.DataJSON,
-		"meta.json":  res.MetaJSON,
-		"turns.json": res.TurnsJSON,
+	dataJSON, err := res.DataJSON()
+	if err != nil {
+		return err
 	}
+	var (
+		files = map[assetFile][]byte{
+			fileDataJS:    res.DataJS,
+			fileTurnsJS:   res.TurnsJS,
+			fileMetaJS:    res.MetaJS,
+			fileDataJSON:  dataJSON,
+			fileMetaJSON:  res.MetaJSON(),
+			fileTurnsJSON: res.TurnsJSON(),
+		}
+	)
 	for name, data := range files {
-		if err := atomicWrite(filepath.Join(dir, name), data); err != nil {
+		if err := atomicWrite(filepath.Join(dir, string(name)), data); err != nil {
 			return err
 		}
 	}
@@ -311,8 +529,10 @@ func writeOutputs(dir string, res *aggregator.ExportResult) error {
 }
 
 func atomicWrite(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	var (
+		tmp = path + string(tmpSuffix)
+	)
+	if err := os.WriteFile(tmp, data, os.FileMode(fileMode)); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

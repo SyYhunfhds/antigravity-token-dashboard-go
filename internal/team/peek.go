@@ -239,14 +239,41 @@ func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string)
 		now      = time.Now()
 		needPull = !disabled && baseURL != "" && (entry == nil || now.Sub(entry.FetchedAt) >= time.Duration(PeekTTL))
 		prevETag string
+		waitCh   chan struct{}
+		ownRun   bool
 	)
 	if entry != nil {
 		prevETag = entry.Revision
 	}
+	if needPull {
+		if c.peekFlight == nil {
+			c.peekFlight = make(map[string]chan struct{})
+		}
+		if existing, busy := c.peekFlight[target]; busy {
+			waitCh = existing
+		} else {
+			waitCh = make(chan struct{})
+			c.peekFlight[target] = waitCh
+			ownRun = true
+		}
+	}
 	c.mu.Unlock()
 
 	if needPull {
-		c.fetchPeek(ctx, httpCli, target, prevETag)
+		if ownRun {
+			c.fetchPeek(ctx, httpCli, target, prevETag)
+			c.mu.Lock()
+			if cur, ok := c.peekFlight[target]; ok && cur == waitCh {
+				delete(c.peekFlight, target)
+			}
+			c.mu.Unlock()
+			close(waitCh)
+		} else if waitCh != nil {
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+			}
+		}
 	}
 
 	c.mu.Lock()
@@ -327,6 +354,7 @@ func (c *Client) peekViewLocked(groupID string, knownRev string) GroupView {
 }
 
 func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID string, prevETag string) {
+	defer httpCli.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.usageURL(groupID), nil)
 	if err != nil {
 		c.setPeekNote(groupID, NoteFail)

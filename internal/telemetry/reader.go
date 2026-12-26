@@ -2,11 +2,13 @@ package telemetry
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +19,68 @@ import (
 	"antigravity-token-dashboard-go/internal/model/entity"
 	_ "github.com/gogf/gf/contrib/drivers/sqlite/v2"
 	"github.com/gogf/gf/v2/database/gdb"
+)
+
+type dbDriver string
+
+const (
+	driverSQLite dbDriver = "sqlite"
+)
+
+type dsnParam string
+
+const (
+	dsnScheme   dsnParam = "file"
+	dsnReadOnly dsnParam = "mode=ro&_pragma=busy_timeout(5000)&_pragma=cache_size(-1024)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)"
+)
+
+type dbLabel string
+
+const (
+	labelUnknownWS dbLabel = "Unknown Workspace"
+	labelMainRow   dbLabel = "main"
+	labelConvoPref dbLabel = "Conversation "
+	labelConvoDir  dbLabel = "conversations"
+	labelAnnotDir  dbLabel = "annotations"
+	labelSumDB     dbLabel = "conversation_summaries.db"
+	labelGlobDB    dbLabel = "*.db"
+	labelExtPbtxt  dbLabel = ".pbtxt"
+	labelCLISuf    dbLabel = "-cli"
+	labelIDESuf    dbLabel = "-ide"
+	labelDotGem    dbLabel = ".gemini"
+	labelAGName    dbLabel = "antigravity"
+)
+
+type readerCap int
+
+const (
+	maxRetry      readerCap = 3
+	maxUnescape   readerCap = 2
+	maxTitleRunes readerCap = 80
+	shortIDLen    readerCap = 8
+	uriScanWin    readerCap = 300
+	uriPrefixBack readerCap = 3
+	minURISize    readerCap = 8
+	stepTypeGen   readerCap = 15
+	maxPoolWorker readerCap = 2
+	maxOpenConn   readerCap = 1
+	maxIdleConn   readerCap = 0
+)
+
+type retryDelay time.Duration
+
+const (
+	baseRetryWait retryDelay = retryDelay(100 * time.Millisecond)
+)
+
+type sqlText string
+
+const (
+	sqlTrajBlob  sqlText = "SELECT data FROM trajectory_metadata_blob WHERE id = ? LIMIT 1"
+	sqlHasGenTbl sqlText = "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?"
+	sqlGenMeta   sqlText = "SELECT data FROM gen_metadata WHERE data IS NOT NULL"
+	sqlStepsGen  sqlText = "SELECT idx, metadata FROM steps WHERE step_type = ? ORDER BY idx ASC"
+	sqlShrinkMem sqlText = "PRAGMA shrink_memory"
 )
 
 var (
@@ -50,13 +114,58 @@ type ConversationMeta struct {
 	SubagentRole     string
 }
 
+// LoadedConvo pairs conversation metadata with its parsed generation turns.
+type LoadedConvo struct {
+	Meta  ConversationMeta
+	Turns []Turn
+}
+
+type summaryTitleCacheEntry struct {
+	mtime int64
+	size  int64
+	data  map[string]string
+}
+
+type wsMapEntry struct {
+	mtime int64
+	size  int64
+	data  map[string]string
+}
+
+type pbtxtEntry struct {
+	mtime int64
+	size  int64
+	title string
+}
+
+type convoCacheEntry struct {
+	mtime int64
+	size  int64
+	meta  ConversationMeta
+	turns []Turn
+}
+
+var (
+	summaryTitleCacheMu sync.Mutex
+	summaryTitleCache   = make(map[string]summaryTitleCacheEntry)
+
+	wsMapCacheMu sync.Mutex
+	wsMapCache   = make(map[string]wsMapEntry)
+
+	pbtxtCacheMu sync.Mutex
+	pbtxtCache   = make(map[string]pbtxtEntry)
+
+	convoCacheMu sync.Mutex
+	convoCache   = make(map[string]convoCacheEntry)
+)
+
 // DefaultAntigravityDir returns ~/.gemini/antigravity.
 func DefaultAntigravityDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".gemini", "antigravity")
+	return filepath.Join(home, string(labelDotGem), string(labelAGName))
 }
 
 // AntigravityDataRoots returns existing desktop, CLI, IDE, and extra data roots.
@@ -64,23 +173,27 @@ func AntigravityDataRoots(primary string, extraDirs []string) []string {
 	if primary == "" {
 		primary = DefaultAntigravityDir()
 	}
-	parent := filepath.Dir(primary)
-	base := filepath.Base(primary)
-	candidates := []string{
-		primary,
-		filepath.Join(parent, base+"-cli"),
-		filepath.Join(parent, base+"-ide"),
-	}
+	var (
+		parent     = filepath.Dir(primary)
+		base       = filepath.Base(primary)
+		candidates = []string{
+			primary,
+			filepath.Join(parent, base+string(labelCLISuf)),
+			filepath.Join(parent, base+string(labelIDESuf)),
+		}
+		roots []string
+		seen  = make(map[string]struct{})
+	)
 	candidates = append(candidates, extraDirs...)
 
-	var roots []string
-	seen := make(map[string]struct{})
 	for _, c := range candidates {
 		abs, err := filepath.Abs(c)
 		if err != nil {
 			continue
 		}
-		key := strings.ToLower(abs)
+		var (
+			key = strings.ToLower(abs)
+		)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -94,11 +207,13 @@ func AntigravityDataRoots(primary string, extraDirs []string) []string {
 
 // CleanWorkspacePath decodes a workspace URI/path and extracts its basename.
 func CleanWorkspacePath(rawURI string) (string, string) {
-	p := rawURI
-	if strings.HasPrefix(p, "file://") {
-		p = p[7:]
+	var (
+		p = rawURI
+	)
+	if strings.HasPrefix(p, string(textFilePrefix)) {
+		p = p[len(textFilePrefix):]
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < int(maxUnescape); i++ {
 		if !reWorkspaceEscape.MatchString(p) {
 			break
 		}
@@ -112,12 +227,14 @@ func CleanWorkspacePath(rawURI string) (string, string) {
 	if reDrivePrefix.MatchString(p) {
 		p = p[1:]
 	}
-	name := p
+	var (
+		name = p
+	)
 	if idx := strings.LastIndex(p, "/"); idx >= 0 {
 		name = p[idx+1:]
 	}
 	if name == "" || reDriveOnly.MatchString(name) {
-		name = "Unknown Workspace"
+		name = string(labelUnknownWS)
 	}
 	return p, name
 }
@@ -127,38 +244,33 @@ func sqliteReadOnlyDSN(dbPath string) string {
 	if err != nil {
 		abs = dbPath
 	}
-	slashed := filepath.ToSlash(abs)
+	var (
+		slashed = filepath.ToSlash(abs)
+	)
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
 	}
-	u := url.URL{
-		Scheme:   "file",
-		Path:     slashed,
-		RawQuery: "mode=ro&_pragma=busy_timeout(5000)",
-	}
+	var (
+		u = url.URL{
+			Scheme:   string(dsnScheme),
+			Path:     slashed,
+			RawQuery: string(dsnReadOnly),
+		}
+	)
 	return u.String()
 }
 
-type summaryTitleCacheEntry struct {
-	mtime int64
-	size  int64
-	data  map[string]string
-}
-
-var (
-	summaryTitleCacheMu sync.Mutex
-	summaryTitleCache   = make(map[string]summaryTitleCacheEntry)
-)
-
 func openReadOnlyGDB(dbPath string) (gdb.DB, error) {
 	return gdb.New(gdb.ConfigNode{
-		Type: "sqlite",
+		Type: string(driverSQLite),
 		Name: sqliteReadOnlyDSN(dbPath),
 	})
 }
 
 func getConversationSummariesTitles(baseDir string) map[string]string {
-	csDB := filepath.Join(baseDir, "conversation_summaries.db")
+	var (
+		csDB = filepath.Join(baseDir, string(labelSumDB))
+	)
 	st, err := os.Stat(csDB)
 	if err != nil {
 		return nil
@@ -172,15 +284,19 @@ func getConversationSummariesTitles(baseDir string) map[string]string {
 	}
 	summaryTitleCacheMu.Unlock()
 
-	ctx := context.Background()
+	var (
+		ctx = context.Background()
+	)
 	db, err := openReadOnlyGDB(abs)
 	if err != nil {
 		return nil
 	}
 	defer func() { _ = db.Close(ctx) }()
 
-	cols := dao.ConversationSummaries.Columns()
-	var rows []entity.ConversationSummaries
+	var (
+		cols = dao.ConversationSummaries.Columns()
+		rows []entity.ConversationSummaries
+	)
 	err = db.Model(dao.ConversationSummaries.Table()).Ctx(ctx).
 		Fields(cols.ConversationId, cols.Title, cols.Preview).
 		Scan(&rows)
@@ -188,21 +304,27 @@ func getConversationSummariesTitles(baseDir string) map[string]string {
 		return nil
 	}
 
-	titles := make(map[string]string, len(rows))
+	var (
+		titles = make(map[string]string, len(rows))
+	)
 	for _, r := range rows {
 		if r.ConversationId == "" {
 			continue
 		}
-		cleanTitle := strings.TrimSpace(r.Title)
+		var (
+			cleanTitle = strings.TrimSpace(r.Title)
+		)
 		if cleanTitle != "" {
 			titles[r.ConversationId] = cleanTitle
 		} else if r.Preview != "" {
 			for _, ln := range strings.Split(r.Preview, "\n") {
 				ln = strings.TrimSpace(ln)
 				if ln != "" {
-					runes := []rune(ln)
-					if len(runes) > 80 {
-						ln = strings.TrimSpace(string(runes[:80]))
+					var (
+						runes = []rune(ln)
+					)
+					if len(runes) > int(maxTitleRunes) {
+						ln = strings.TrimSpace(string(runes[:maxTitleRunes]))
 					}
 					titles[r.ConversationId] = ln
 					break
@@ -221,45 +343,88 @@ func getConversationSummariesTitles(baseDir string) map[string]string {
 	return titles
 }
 
+func readPbtxtTitle(pbtxt string) string {
+	st, err := os.Stat(pbtxt)
+	if err != nil {
+		return ""
+	}
+	var (
+		mtime = st.ModTime().UnixNano()
+		size  = st.Size()
+	)
+	pbtxtCacheMu.Lock()
+	if cached, ok := pbtxtCache[pbtxt]; ok && cached.mtime == mtime && cached.size == size {
+		pbtxtCacheMu.Unlock()
+		return cached.title
+	}
+	pbtxtCacheMu.Unlock()
+
+	data, err := os.ReadFile(pbtxt)
+	if err != nil {
+		return ""
+	}
+	var (
+		title string
+	)
+	if m := rePbtxtTitle.FindSubmatch(data); m != nil {
+		title = strings.TrimSpace(string(m[1]))
+	}
+
+	pbtxtCacheMu.Lock()
+	pbtxtCache[pbtxt] = pbtxtEntry{
+		mtime: mtime,
+		size:  size,
+		title: title,
+	}
+	pbtxtCacheMu.Unlock()
+	return title
+}
+
 // GetConversationTitle reads a human-readable title from annotations or conversation_summaries.db.
 func GetConversationTitle(convoID, baseDir string) string {
-	pbtxt := filepath.Join(baseDir, "annotations", convoID+".pbtxt")
-	if data, err := os.ReadFile(pbtxt); err == nil {
-		if m := rePbtxtTitle.FindSubmatch(data); m != nil {
-			if t := strings.TrimSpace(string(m[1])); t != "" {
-				return t
-			}
-		}
+	var (
+		pbtxt = filepath.Join(baseDir, string(labelAnnotDir), convoID+string(labelExtPbtxt))
+	)
+	if t := readPbtxtTitle(pbtxt); t != "" {
+		return t
 	}
 	if titles := getConversationSummariesTitles(baseDir); titles != nil {
 		if t := titles[convoID]; t != "" {
 			return t
 		}
 	}
-	short := convoID
-	if len(short) > 8 {
-		short = short[:8]
+	var (
+		short = convoID
+	)
+	if len(short) > int(shortIDLen) {
+		short = short[:shortIDLen]
 	}
-	return "Conversation " + short
+	return string(labelConvoPref) + short
 }
 
 func extractSummaryWorkspaceURI(chunk []byte) string {
-	loc := reSummaryFileURI.FindIndex(chunk)
+	var (
+		loc = reSummaryFileURI.FindIndex(chunk)
+	)
 	if loc == nil {
 		return ""
 	}
-	uri := chunk[loc[0]:loc[1]]
-	prefixStart := loc[0] - 3
+	var (
+		uri         = chunk[loc[0]:loc[1]]
+		prefixStart = loc[0] - int(uriPrefixBack)
+	)
 	if prefixStart < 0 {
 		prefixStart = 0
 	}
 	if m := reWireWorkspaceURI.FindSubmatch(chunk[prefixStart:loc[0]]); m != nil {
-		rawLen := m[1]
-		size := int(rawLen[len(rawLen)-1])
+		var (
+			rawLen = m[1]
+			size   = int(rawLen[len(rawLen)-1])
+		)
 		if len(rawLen) == 2 {
-			size = (size << 7) | int(rawLen[0]&0x7f)
+			size = (size << shiftStep) | int(rawLen[0]&byte(maskPayload))
 		}
-		if size >= 8 && size < len(uri) {
+		if size >= int(minURISize) && size < len(uri) {
 			if utf8.Valid(uri[:size]) {
 				return string(uri[:size])
 			}
@@ -268,59 +433,104 @@ func extractSummaryWorkspaceURI(chunk []byte) string {
 	return string(uri)
 }
 
-// GetWorkspaceMapping reads workspace names from summary protobufs in baseDir.
-func GetWorkspaceMapping(baseDir string) map[string]string {
-	mapping := make(map[string]string)
-	for _, fn := range summaryFilenames {
-		content, err := os.ReadFile(filepath.Join(baseDir, fn))
-		if err != nil {
-			continue
+func readSummaryFileMap(fullPath string) map[string]string {
+	st, err := os.Stat(fullPath)
+	if err != nil {
+		return nil
+	}
+	var (
+		mtime = st.ModTime().UnixNano()
+		size  = st.Size()
+	)
+	wsMapCacheMu.Lock()
+	if cached, ok := wsMapCache[fullPath]; ok && cached.mtime == mtime && cached.size == size {
+		wsMapCacheMu.Unlock()
+		return cached.data
+	}
+	wsMapCacheMu.Unlock()
+
+	content, err := os.ReadFile(fullPath)
+	if err != nil {
+		return nil
+	}
+	var (
+		parsed  = make(map[string]string)
+		matches = reUUID.FindAllIndex(content, -1)
+	)
+	for _, loc := range matches {
+		var (
+			cid = string(content[loc[0]:loc[1]])
+			end = loc[1] + int(uriScanWin)
+		)
+		if end > len(content) {
+			end = len(content)
 		}
-		matches := reUUID.FindAllIndex(content, -1)
-		for _, loc := range matches {
-			cid := string(content[loc[0]:loc[1]])
-			end := loc[1] + 300
-			if end > len(content) {
-				end = len(content)
-			}
-			uri := extractSummaryWorkspaceURI(content[loc[1]:end])
-			if uri != "" {
-				_, ws := CleanWorkspacePath(uri)
-				if ws != "Unknown Workspace" {
-					if _, exists := mapping[cid]; !exists {
-						mapping[cid] = ws
-					}
+		var (
+			uri = extractSummaryWorkspaceURI(content[loc[1]:end])
+		)
+		if uri != "" {
+			_, ws := CleanWorkspacePath(uri)
+			if ws != string(labelUnknownWS) {
+				if _, exists := parsed[cid]; !exists {
+					parsed[cid] = ws
 				}
+			}
+		}
+	}
+
+	wsMapCacheMu.Lock()
+	wsMapCache[fullPath] = wsMapEntry{
+		mtime: mtime,
+		size:  size,
+		data:  parsed,
+	}
+	wsMapCacheMu.Unlock()
+	return parsed
+}
+
+// GetWorkspaceMapping reads workspace names from summary protobufs in baseDir with mtime/size caching.
+func GetWorkspaceMapping(baseDir string) map[string]string {
+	var (
+		mapping = make(map[string]string)
+	)
+	for _, fn := range summaryFilenames {
+		var (
+			part = readSummaryFileMap(filepath.Join(baseDir, fn))
+		)
+		for cid, ws := range part {
+			if _, exists := mapping[cid]; !exists {
+				mapping[cid] = ws
 			}
 		}
 	}
 	return mapping
 }
 
-func readModelSlugs(ctx context.Context, db gdb.DB) map[string]string {
-	count, err := db.Model("sqlite_master").Ctx(ctx).
-		Where("type", "table").
-		Where("name", dao.GenMetadata.Table()).
-		Count()
-	if err != nil || count == 0 {
-		return nil
-	}
-	cols := dao.GenMetadata.Columns()
-	var rows []entity.GenMetadata
-	if err := db.Model(dao.GenMetadata.Table()).Ctx(ctx).
-		Fields(cols.Data).
-		WhereNotNull(cols.Data).
-		Scan(&rows); err != nil {
+func streamModelSlugs(ctx context.Context, sqlDB *sql.DB) map[string]string {
+	var (
+		count int
+	)
+	if err := sqlDB.QueryRowContext(ctx, string(sqlHasGenTbl), dao.GenMetadata.Table()).Scan(&count); err != nil || count == 0 {
 		return nil
 	}
 
-	models := make(map[string]string)
-	ambiguous := make(map[string]bool)
-	for _, r := range rows {
-		if len(r.Data) == 0 {
+	rows, err := sqlDB.QueryContext(ctx, string(sqlGenMeta))
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	var (
+		models    = make(map[string]string)
+		ambiguous = make(map[string]bool)
+		blob      []byte
+	)
+	for rows.Next() {
+		blob = blob[:0]
+		if err := rows.Scan(&blob); err != nil || len(blob) == 0 {
 			continue
 		}
-		if mid, slug, ok := ExtractGenerationModel(r.Data); ok {
+		if mid, slug, ok := ExtractGenerationModel(blob); ok {
 			if existing, seen := models[mid]; seen && existing != slug {
 				ambiguous[mid] = true
 			} else {
@@ -334,99 +544,26 @@ func readModelSlugs(ctx context.Context, db gdb.DB) map[string]string {
 	return models
 }
 
-// ReadConversationTurns reads all step_type=15 generation turns from a conversation DB in read-only mode via GoFrame gdb.
-func ReadConversationTurns(dbPath string) ([]Turn, error) {
-	ctx := context.Background()
-	convoID := strings.TrimSuffix(filepath.Base(dbPath), filepath.Ext(dbPath))
-
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		db, err := openReadOnlyGDB(dbPath)
-		if err != nil {
-			lastErr = err
-			time.Sleep(time.Duration(100*(1<<attempt)) * time.Millisecond)
-			continue
+func readTrajMetaSQL(ctx context.Context, sqlDB *sql.DB, convoID, dbPath string) ConversationMeta {
+	var (
+		res = ConversationMeta{
+			ConvoID:       convoID,
+			DBPath:        dbPath,
+			WorkspaceName: string(labelUnknownWS),
+			Workspace:     string(labelUnknownWS),
+			GitBranch:     string(textMainBranch),
+			AgentName:     string(textDefAgent),
 		}
-
-		turns, err := readTurnsFromGDB(ctx, db, convoID)
-		_ = db.Close(ctx)
-		if err == nil {
-			return turns, nil
-		}
-		lastErr = err
-		time.Sleep(time.Duration(100*(1<<attempt)) * time.Millisecond)
+		blob []byte
+	)
+	if err := sqlDB.QueryRowContext(ctx, string(sqlTrajBlob), string(labelMainRow)).Scan(&blob); err != nil {
+		return res
 	}
-	return nil, lastErr
-}
-
-func readTurnsFromGDB(ctx context.Context, db gdb.DB, convoID string) ([]Turn, error) {
-	cols := dao.Steps.Columns()
-	var rows []entity.Steps
-	err := db.Model(dao.Steps.Table()).Ctx(ctx).
-		Fields(cols.Idx, cols.Metadata).
-		Where(cols.StepType, 15).
-		OrderAsc(cols.Idx).
-		Scan(&rows)
-	if err != nil {
-		return nil, err
-	}
-
-	slugs := readModelSlugs(ctx, db)
-	var turns []Turn
-	for _, r := range rows {
-		t := ExtractStepTelemetry(r.Metadata)
-		if t == nil {
-			continue
-		}
-		t.StepIdx = r.Idx
-		t.ConvoID = convoID
-		if slug, ok := slugs[t.ModelID]; ok && slug != "" {
-			t.ModelSlug = slug
-		}
-		ttft, lat := ExtractWireLatencyMs(r.Metadata)
-		t.TTFTMs = ttft
-		t.LatencyMs = lat
-		turns = append(turns, *t)
-	}
-	return turns, nil
-}
-
-// ReadSingleConversationMetadata extracts trajectory_metadata_blob from a conversation DB via GoFrame gdb.
-func ReadSingleConversationMetadata(dbPath string) ConversationMeta {
-	ctx := context.Background()
-	convoID := strings.TrimSuffix(filepath.Base(dbPath), filepath.Ext(dbPath))
-	res := ConversationMeta{
-		ConvoID:       convoID,
-		DBPath:        dbPath,
-		WorkspaceName: "Unknown Workspace",
-		Workspace:     "Unknown Workspace",
-		GitBranch:     "main",
-		AgentName:     "default",
-	}
-
-	cols := dao.TrajectoryMetadataBlob.Columns()
-	for attempt := 0; attempt < 3; attempt++ {
-		db, err := openReadOnlyGDB(dbPath)
-		if err != nil {
-			time.Sleep(time.Duration(100*(1<<attempt)) * time.Millisecond)
-			continue
-		}
-		var row *entity.TrajectoryMetadataBlob
-		err = db.Model(dao.TrajectoryMetadataBlob.Table()).Ctx(ctx).
-			Fields(cols.Data).
-			Where(cols.Id, "main").
-			Scan(&row)
-		_ = db.Close(ctx)
-		if err != nil {
-			time.Sleep(time.Duration(100*(1<<attempt)) * time.Millisecond)
-			continue
-		}
-		var blob []byte
-		if row != nil {
-			blob = row.Data
-		}
-		traj := ExtractTrajectoryMetadata(blob)
-		wsPath, wsName := CleanWorkspacePath(traj.RawWorkspaceURI)
+	var (
+		traj = ExtractTrajectoryMetadata(blob)
+	)
+	wsPath, wsName := CleanWorkspacePath(traj.RawWorkspaceURI)
+	{
 		res.WorkspacePath = wsPath
 		res.WorkspaceName = wsName
 		res.Workspace = wsName
@@ -438,47 +575,146 @@ func ReadSingleConversationMetadata(dbPath string) ConversationMeta {
 		res.ParentConvoID = traj.ParentConvoID
 		res.SubagentType = traj.SubagentType
 		res.SubagentRole = traj.SubagentRole
-		return res
 	}
 	return res
 }
 
-// DiscoverAllConversations scans all Antigravity data roots and returns deduplicated conversation metadata sorted by mtime desc.
-func DiscoverAllConversations(primaryDir string, extraDirs []string) ([]ConversationMeta, error) {
-	roots := AntigravityDataRoots(primaryDir, extraDirs)
-	if len(roots) == 0 {
-		return nil, fmt.Errorf("未找到 Antigravity 数据目录，请先打开并使用 Antigravity")
+func streamStepsSQL(ctx context.Context, sqlDB *sql.DB, convoID string) ([]Turn, error) {
+	var (
+		slugs = streamModelSlugs(ctx, sqlDB)
+	)
+	rows, err := sqlDB.QueryContext(ctx, string(sqlStepsGen), int(stepTypeGen))
+	if err != nil {
+		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 
-	type dbEntry struct {
-		path    string
-		baseDir string
-		mtime   int64
-		size    int64
-		name    string
+	var (
+		turns    []Turn
+		idx      int
+		metaBlob []byte
+	)
+	for rows.Next() {
+		metaBlob = metaBlob[:0]
+		if err := rows.Scan(&idx, &metaBlob); err != nil {
+			return nil, err
+		}
+		var (
+			t = ExtractStepData(metaBlob)
+		)
+		if t == nil {
+			continue
+		}
+		{
+			t.StepIdx = idx
+			t.ConvoID = convoID
+		}
+		if slug, ok := slugs[t.ModelID]; ok && slug != "" {
+			t.ModelSlug = slug
+		}
+		turns = append(turns, *t)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return turns, nil
+}
 
-	var entries []dbEntry
-	wsMappings := make(map[string]map[string]string)
+// readConvoOnce opens a conversation SQLite DB once and streams metadata + generation turns.
+func readConvoOnce(dbPath string) (ConversationMeta, []Turn, error) {
+	var (
+		ctx     = context.Background()
+		convoID = strings.TrimSuffix(filepath.Base(dbPath), filepath.Ext(dbPath))
+		lastErr error
+	)
+	for attempt := 0; attempt < int(maxRetry); attempt++ {
+		db, err := openReadOnlyGDB(dbPath)
+		if err != nil {
+			lastErr = err
+			time.Sleep(time.Duration(baseRetryWait) * time.Duration(1<<attempt))
+			continue
+		}
+		sqlDB, masterErr := db.GetCore().Master()
+		if masterErr != nil {
+			_ = db.Close(ctx)
+			lastErr = masterErr
+			time.Sleep(time.Duration(baseRetryWait) * time.Duration(1<<attempt))
+			continue
+		}
+		{
+			sqlDB.SetMaxOpenConns(int(maxOpenConn))
+			sqlDB.SetMaxIdleConns(int(maxIdleConn))
+		}
+		var (
+			meta = readTrajMetaSQL(ctx, sqlDB, convoID, dbPath)
+		)
+		turns, readErr := streamStepsSQL(ctx, sqlDB, convoID)
+		_, _ = sqlDB.ExecContext(ctx, string(sqlShrinkMem))
+		_ = db.Close(ctx)
+		if readErr == nil {
+			return meta, turns, nil
+		}
+		lastErr = readErr
+		time.Sleep(time.Duration(baseRetryWait) * time.Duration(1<<attempt))
+	}
+	return ConversationMeta{ConvoID: convoID, DBPath: dbPath}, nil, lastErr
+}
 
+// ReadConversationTurns reads all step_type=15 generation turns from a conversation DB in read-only mode via GoFrame gdb.
+func ReadConversationTurns(dbPath string) ([]Turn, error) {
+	_, turns, err := readConvoOnce(dbPath)
+	return turns, err
+}
+
+// ReadSingleConversationMetadata extracts trajectory_metadata_blob from a conversation DB via GoFrame gdb.
+func ReadSingleConversationMetadata(dbPath string) ConversationMeta {
+	meta, _, _ := readConvoOnce(dbPath)
+	return meta
+}
+
+type dbFileEntry struct {
+	path    string
+	absPath string
+	baseDir string
+	convoID string
+	mtime   int64
+	size    int64
+	name    string
+}
+
+func scanDBFiles(roots []string) []dbFileEntry {
+	var (
+		entries []dbFileEntry
+	)
 	for _, root := range roots {
-		convDir := filepath.Join(root, "conversations")
-		matches, err := filepath.Glob(filepath.Join(convDir, "*.db"))
+		var (
+			convDir = filepath.Join(root, string(labelConvoDir))
+		)
+		matches, err := filepath.Glob(filepath.Join(convDir, string(labelGlobDB)))
 		if err != nil || len(matches) == 0 {
 			continue
 		}
-		wsMappings[root] = GetWorkspaceMapping(root)
 		for _, p := range matches {
 			st, err := os.Stat(p)
 			if err != nil || st.IsDir() {
 				continue
 			}
-			entries = append(entries, dbEntry{
+			abs, err := filepath.Abs(p)
+			if err != nil {
+				abs = p
+			}
+			var (
+				name = filepath.Base(p)
+				cid  = strings.TrimSuffix(name, filepath.Ext(name))
+			)
+			entries = append(entries, dbFileEntry{
 				path:    p,
+				absPath: abs,
 				baseDir: root,
+				convoID: cid,
 				mtime:   st.ModTime().UnixNano(),
 				size:    st.Size(),
-				name:    filepath.Base(p),
+				name:    name,
 			})
 		}
 	}
@@ -490,27 +726,161 @@ func DiscoverAllConversations(primaryDir string, extraDirs []string) ([]Conversa
 		return entries[i].name > entries[j].name
 	})
 
-	seen := make(map[string]struct{})
-	var results []ConversationMeta
+	var (
+		seen   = make(map[string]struct{}, len(entries))
+		unique = make([]dbFileEntry, 0, len(entries))
+	)
 	for _, e := range entries {
-		cid := strings.TrimSuffix(e.name, filepath.Ext(e.name))
-		key := strings.ToLower(cid)
+		var (
+			key = strings.ToLower(e.convoID)
+		)
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
+		unique = append(unique, e)
+	}
+	return unique
+}
 
-		meta := ReadSingleConversationMetadata(e.path)
-		if meta.WorkspaceName == "" || meta.WorkspaceName == "Unknown Workspace" {
-			if mapped := wsMappings[e.baseDir][cid]; mapped != "" {
-				meta.WorkspaceName = mapped
-				meta.Workspace = mapped
+// LoadAllConversations discovers and loads all local conversations using (path, mtime, size) caching
+// and a bounded parallel worker pool for cache misses. Returns loaded items and count of freshly parsed DBs.
+func LoadAllConversations(primaryDir string, extraDirs []string) ([]LoadedConvo, int, error) {
+	var (
+		roots = AntigravityDataRoots(primaryDir, extraDirs)
+	)
+	if len(roots) == 0 {
+		return nil, 0, fmt.Errorf("未找到 Antigravity 数据目录，请先打开并使用 Antigravity")
+	}
+
+	var (
+		entries    = scanDBFiles(roots)
+		wsMappings = make(map[string]map[string]string, len(roots))
+		activeKeys = make(map[string]struct{}, len(entries))
+		results    = make([]LoadedConvo, len(entries))
+		missIdx    []int
+	)
+	for _, root := range roots {
+		wsMappings[root] = GetWorkspaceMapping(root)
+	}
+
+	convoCacheMu.Lock()
+	for i, e := range entries {
+		activeKeys[e.absPath] = struct{}{}
+		if cached, ok := convoCache[e.absPath]; ok && cached.mtime == e.mtime && cached.size == e.size {
+			results[i] = LoadedConvo{
+				Meta:  cached.meta,
+				Turns: cached.turns,
+			}
+		} else {
+			missIdx = append(missIdx, i)
+		}
+	}
+	for k := range convoCache {
+		if _, alive := activeKeys[k]; !alive {
+			delete(convoCache, k)
+		}
+	}
+	convoCacheMu.Unlock()
+
+	if len(missIdx) > 0 {
+		var (
+			workers = runtime.NumCPU()
+		)
+		if workers > int(maxPoolWorker) {
+			workers = int(maxPoolWorker)
+		}
+		if workers > len(missIdx) {
+			workers = len(missIdx)
+		}
+		if workers < 1 {
+			workers = 1
+		}
+
+		var (
+			jobs    = make(chan int, len(missIdx))
+			wg      sync.WaitGroup
+			parsedM sync.Mutex
+			updates = make(map[string]convoCacheEntry, len(missIdx))
+		)
+		for _, idx := range missIdx {
+			jobs <- idx
+		}
+		close(jobs)
+
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					var (
+						e = entries[idx]
+					)
+					meta, turns, err := readConvoOnce(e.path)
+					if err != nil {
+						continue
+					}
+					results[idx] = LoadedConvo{
+						Meta:  meta,
+						Turns: turns,
+					}
+					parsedM.Lock()
+					updates[e.absPath] = convoCacheEntry{
+						mtime: e.mtime,
+						size:  e.size,
+						meta:  meta,
+						turns: turns,
+					}
+					parsedM.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+
+		convoCacheMu.Lock()
+		for k, v := range updates {
+			convoCache[k] = v
+		}
+		convoCacheMu.Unlock()
+	}
+
+	var (
+		out = make([]LoadedConvo, 0, len(results))
+	)
+	for i, e := range entries {
+		var (
+			item = results[i]
+		)
+		if item.Meta.ConvoID == "" {
+			continue
+		}
+		if item.Meta.WorkspaceName == "" || item.Meta.WorkspaceName == string(labelUnknownWS) {
+			if mapped := wsMappings[e.baseDir][e.convoID]; mapped != "" {
+				item.Meta.WorkspaceName = mapped
+				item.Meta.Workspace = mapped
 			}
 		}
-		meta.Title = GetConversationTitle(cid, e.baseDir)
-		meta.LastModified = float64(e.mtime) / 1e9
-		meta.SizeBytes = e.size
-		results = append(results, meta)
+		{
+			item.Meta.Title = GetConversationTitle(e.convoID, e.baseDir)
+			item.Meta.LastModified = float64(e.mtime) / float64(nsPerSec)
+			item.Meta.SizeBytes = e.size
+		}
+		out = append(out, item)
 	}
-	return results, nil
+	return out, len(missIdx), nil
+}
+
+// DiscoverAllConversations scans all Antigravity data roots and returns deduplicated conversation metadata sorted by mtime desc.
+func DiscoverAllConversations(primaryDir string, extraDirs []string) ([]ConversationMeta, error) {
+	loaded, _, err := LoadAllConversations(primaryDir, extraDirs)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		out = make([]ConversationMeta, 0, len(loaded))
+	)
+	for _, item := range loaded {
+		out = append(out, item.Meta)
+	}
+	return out, nil
 }
