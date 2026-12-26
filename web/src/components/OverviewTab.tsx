@@ -331,10 +331,10 @@ export function OverviewTab({
                   setPinnedRanges((prev) => (prev.includes(raw) ? prev : [...prev, raw]));
                 }
               }}
-              className={`flex min-h-8 flex-wrap items-center gap-1.5 rounded-lg px-1.5 py-0.5 transition-all ${
+              className={`flex min-h-8 flex-wrap items-center gap-2 rounded-lg py-0 transition-all ${
                 draggingPreset || dropActive
-                  ? 'border border-dashed border-blue-500 bg-blue-500/8 dark:border-sky-400 dark:bg-sky-500/10'
-                  : 'border border-transparent'
+                  ? 'bg-blue-500/8 px-1.5 outline-1 outline-dashed outline-blue-500 dark:bg-sky-500/10 dark:outline-sky-400'
+                  : ''
               }`}
               aria-label="收藏的时间范围快捷栏"
             >
@@ -364,7 +364,7 @@ export function OverviewTab({
                         reorderPinned(src, presetKey);
                       }
                     }}
-                    className={`group inline-flex items-center rounded-md border text-xs font-medium transition-colors ${
+                    className={`group relative inline-flex h-8 items-center overflow-visible rounded-lg border text-xs font-medium transition-colors ${
                       active
                         ? 'border-blue-600 bg-blue-600 text-white shadow-2xs dark:border-sky-500 dark:bg-sky-500/25 dark:text-sky-200'
                         : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-700'
@@ -373,7 +373,7 @@ export function OverviewTab({
                     <button
                       type="button"
                       onClick={() => selectPinnedRange(presetKey)}
-                      className="cursor-pointer py-1 pl-2.5 pr-1.5"
+                      className="inline-flex h-full cursor-pointer items-center justify-center rounded-lg px-3 whitespace-nowrap"
                     >
                       {def.label}
                     </button>
@@ -385,13 +385,9 @@ export function OverviewTab({
                         e.stopPropagation();
                         togglePin(presetKey);
                       }}
-                      className={`mr-1 cursor-pointer rounded p-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 ${
-                        active
-                          ? 'hover:bg-white/20 text-white dark:text-sky-200'
-                          : 'hover:bg-slate-200 text-slate-400 hover:text-slate-700 dark:hover:bg-slate-600 dark:hover:text-slate-100'
-                      }`}
+                      className="pointer-events-none absolute -top-1.5 -right-1.5 z-10 inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-full border border-slate-300 bg-white text-slate-500 opacity-0 shadow-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 hover:border-rose-400 hover:bg-rose-50 hover:text-rose-600 focus:pointer-events-auto focus:opacity-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-rose-500/70 dark:hover:bg-rose-950 dark:hover:text-rose-300"
                     >
-                      <X className="h-3 w-3" />
+                      <X className="h-2.5 w-2.5" />
                     </button>
                   </div>
                 );
@@ -409,7 +405,7 @@ export function OverviewTab({
             type="button"
             disabled={syncing || stopped}
             onClick={onRefresh}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
             刷新
@@ -420,7 +416,7 @@ export function OverviewTab({
             <div
               role="group"
               aria-label="数据范围"
-              className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900"
+              className="inline-flex h-8 items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900"
             >
               {(
                 [
@@ -433,7 +429,7 @@ export function OverviewTab({
                   type="button"
                   aria-pressed={scope === opt.value}
                   onClick={() => onScopeChange(opt.value)}
-                  className={`cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                  className={`inline-flex h-full cursor-pointer items-center rounded-md px-3 text-xs font-medium transition-colors ${
                     scope === opt.value
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -450,7 +446,7 @@ export function OverviewTab({
             <div
               role="group"
               aria-label="粒度"
-              className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900"
+              className="inline-flex h-8 items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900"
             >
               {(
                 [
@@ -464,7 +460,7 @@ export function OverviewTab({
                   disabled={opt.disabled}
                   aria-pressed={computed.effectiveGrain === opt.value}
                   onClick={() => !opt.disabled && setGrain(opt.value)}
-                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  className={`inline-flex h-full items-center rounded-md px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                     computed.effectiveGrain === opt.value
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
                       : 'cursor-pointer text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'

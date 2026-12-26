@@ -205,15 +205,15 @@ export function DateRangePicker({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors ${
+        className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
           open
             ? 'border-blue-500 ring-2 ring-blue-500/25'
             : 'border-slate-200 hover:border-slate-300 dark:border-slate-700 dark:hover:border-slate-600'
         } bg-white text-slate-700 dark:bg-slate-800 dark:text-slate-200`}
       >
-        <Calendar className="h-4 w-4 text-slate-400" />
+        <Calendar className="h-3.5 w-3.5 shrink-0 text-slate-400" />
         <span>{displayLabel}</span>
-        <ChevronDown className={`h-4 w-4 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
+        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
 
       {open && (
