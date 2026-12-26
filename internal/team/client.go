@@ -74,6 +74,26 @@ type hourBucket struct {
 	hasCost   bool
 }
 
+type convoHourItem struct {
+	hour       int64
+	model      string
+	tokens     int64
+	calls      int64
+	input      int64
+	cached     int64
+	output     int64
+	costMicroF float64
+	hasCost    bool
+}
+
+type convoBucketCache struct {
+	turnCount int
+	firstTS   string
+	lastTS    string
+	lastStep  int
+	items     []convoHourItem
+}
+
 // Client handles hourly family/team usage sync over HTTPS with custom CA verification,
 // sharing ~/.antigravity-token-dashboard/team-usage.db with the Python client.
 type Client struct {
@@ -99,6 +119,7 @@ type Client struct {
 	peekMap        map[string]*peekEntry
 	peekFlight     map[string]chan struct{}
 	cachedBuckets  []hourBucket
+	convoBuckets   map[string]convoBucketCache
 	lastPostHash   string
 	lastPostAt     time.Time
 	forcePost      bool
@@ -250,9 +271,10 @@ func NewClient(stateDir, baseURL, caPath string, disabled bool, log *glog.Logger
 			{"id": "default", "name": "家庭组 1"},
 			{"id": "group2", "name": "家庭组 2"},
 		},
-		peekMap:    make(map[string]*peekEntry),
-		peekFlight: make(map[string]chan struct{}),
-		forcePost:  true,
+		peekMap:      make(map[string]*peekEntry),
+		peekFlight:   make(map[string]chan struct{}),
+		convoBuckets: make(map[string]convoBucketCache),
+		forcePost:    true,
 	}
 	_ = c.ensureProfile(context.Background())
 	c.loadSharedQuota()
@@ -583,7 +605,64 @@ func (c *Client) usageURL(groupID string, cursor string) string {
 	return buildUsageURL(c.baseURL, groupID, cursor)
 }
 
-func aggregateBuckets(turnsByConvo map[string][]telemetry.Turn, oldest, now int64) []hourBucket {
+func buildConvoHours(turns []telemetry.Turn) []convoHourItem {
+	type bucketKey struct {
+		hour  int64
+		model string
+	}
+	var (
+		agg = make(map[bucketKey]*convoHourItem)
+	)
+	for i := range turns {
+		var (
+			t   = &turns[i]
+			sec int64
+		)
+		if !t.ParsedAt.IsZero() {
+			sec = t.ParsedAt.UTC().Unix()
+		} else {
+			ts, err := time.Parse(time.RFC3339Nano, t.Timestamp)
+			if err != nil {
+				continue
+			}
+			sec = ts.UTC().Unix()
+		}
+		var (
+			hr = (sec / HourSeconds) * HourSeconds
+			k  = bucketKey{hour: hr, model: t.ModelID}
+		)
+		v, ok := agg[k]
+		if !ok {
+			v = &convoHourItem{hour: hr, model: t.ModelID, hasCost: true}
+			agg[k] = v
+		}
+		{
+			v.tokens += t.PromptTokensUncached + t.CachedTokens + t.OutputTokensTotal
+			v.calls++
+			v.input += t.PromptTokensUncached
+			v.cached += t.CachedTokens
+			v.output += t.OutputTokensTotal
+		}
+		if t.EstimatedCostUSD != nil && v.hasCost {
+			v.costMicroF += *t.EstimatedCostUSD * MicroUSDPerUSD
+		} else {
+			v.hasCost = false
+		}
+	}
+	var (
+		out = make([]convoHourItem, 0, len(agg))
+	)
+	for _, v := range agg {
+		out = append(out, *v)
+	}
+	return out
+}
+
+func aggregateBucketsIncremental(
+	turnsByConvo map[string][]telemetry.Turn,
+	cache map[string]convoBucketCache,
+	oldest, now int64,
+) []hourBucket {
 	type bucketKey struct {
 		hour  int64
 		model string
@@ -596,45 +675,62 @@ func aggregateBuckets(turnsByConvo map[string][]telemetry.Turn, oldest, now int6
 	var (
 		agg = make(map[bucketKey]*bucketVal)
 	)
-	for _, turns := range turnsByConvo {
-		for i := range turns {
-			var (
-				t   = &turns[i]
-				sec int64
-			)
-			if !t.ParsedAt.IsZero() {
-				sec = t.ParsedAt.UTC().Unix()
-			} else {
-				ts, err := time.Parse(time.RFC3339Nano, t.Timestamp)
-				if err != nil {
-					continue
-				}
-				sec = ts.UTC().Unix()
+	for cid, turns := range turnsByConvo {
+		var (
+			n = len(turns)
+		)
+		if n == 0 {
+			delete(cache, cid)
+			continue
+		}
+		var (
+			firstTS  = turns[0].Timestamp
+			lastTS   = turns[n-1].Timestamp
+			lastStep = turns[n-1].StepIdx
+			entry, ok = cache[cid]
+		)
+		if !ok || entry.turnCount != n || entry.firstTS != firstTS || entry.lastTS != lastTS || entry.lastStep != lastStep {
+			entry = convoBucketCache{
+				turnCount: n,
+				firstTS:   firstTS,
+				lastTS:    lastTS,
+				lastStep:  lastStep,
+				items:     buildConvoHours(turns),
 			}
-			if sec < oldest || sec > now {
+			cache[cid] = entry
+		}
+		for i := range entry.items {
+			var (
+				it = &entry.items[i]
+			)
+			if it.hour < oldest || it.hour > now {
 				continue
 			}
 			var (
-				hr = (sec / HourSeconds) * HourSeconds
-				k  = bucketKey{hour: hr, model: t.ModelID}
+				k = bucketKey{hour: it.hour, model: it.model}
 			)
-			v, ok := agg[k]
-			if !ok {
+			v, exists := agg[k]
+			if !exists {
 				v = &bucketVal{hasCost: true}
 				agg[k] = v
 			}
 			{
-				v.tokens += t.PromptTokensUncached + t.CachedTokens + t.OutputTokensTotal
-				v.calls++
-				v.input += t.PromptTokensUncached
-				v.cached += t.CachedTokens
-				v.output += t.OutputTokensTotal
+				v.tokens += it.tokens
+				v.calls += it.calls
+				v.input += it.input
+				v.cached += it.cached
+				v.output += it.output
 			}
-			if t.EstimatedCostUSD != nil && v.hasCost {
-				v.costMicro += *t.EstimatedCostUSD * MicroUSDPerUSD
+			if it.hasCost && v.hasCost {
+				v.costMicro += it.costMicroF
 			} else {
 				v.hasCost = false
 			}
+		}
+	}
+	for cid := range cache {
+		if _, alive := turnsByConvo[cid]; !alive {
+			delete(cache, cid)
 		}
 	}
 
@@ -808,8 +904,11 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 		buckets []hourBucket
 	)
 	if turnsByConvo != nil {
-		buckets = aggregateBuckets(turnsByConvo, oldest, now)
 		c.mu.Lock()
+		if c.convoBuckets == nil {
+			c.convoBuckets = make(map[string]convoBucketCache, len(turnsByConvo))
+		}
+		buckets = aggregateBucketsIncremental(turnsByConvo, c.convoBuckets, oldest, now)
 		c.cachedBuckets = buckets
 		c.mu.Unlock()
 	} else {

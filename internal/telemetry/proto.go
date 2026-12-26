@@ -51,12 +51,11 @@ type WireField struct {
 	Bytes  []byte
 }
 
-// ParseWireFields decodes a raw protobuf byte stream into wire fields.
-func ParseWireFields(b []byte) []WireField {
+// ScanWireFields streams decoded protobuf wire fields to fn without allocating a slice.
+func ScanWireFields(b []byte, fn func(WireField) bool) {
 	var (
-		fields = make([]WireField, 0, int(initFields))
-		idx    = 0
-		total  = len(b)
+		idx   = 0
+		total = len(b)
 	)
 
 	for idx < total {
@@ -66,7 +65,7 @@ func ParseWireFields(b []byte) []WireField {
 		)
 		for {
 			if idx >= total {
-				return fields
+				return
 			}
 			var (
 				by = b[idx]
@@ -78,7 +77,7 @@ func ParseWireFields(b []byte) []WireField {
 				break
 			}
 			if shift >= shiftLimit {
-				return fields
+				return
 			}
 		}
 
@@ -95,7 +94,7 @@ func ParseWireFields(b []byte) []WireField {
 			shift = 0
 			for {
 				if idx >= total {
-					return fields
+					return
 				}
 				var (
 					by = b[idx]
@@ -107,20 +106,24 @@ func ParseWireFields(b []byte) []WireField {
 					break
 				}
 				if shift >= shiftLimit {
-					return fields
+					return
 				}
 			}
-			fields = append(fields, WireField{Number: fieldNum, Kind: WireVarint, Varint: val})
+			if !fn(WireField{Number: fieldNum, Kind: WireVarint, Varint: val}) {
+				return
+			}
 
 		case codeFixed64:
 			if idx+int(sizeFixed64) > total {
-				return fields
+				return
 			}
 			var (
 				val = b[idx : idx+int(sizeFixed64)]
 			)
 			idx += int(sizeFixed64)
-			fields = append(fields, WireField{Number: fieldNum, Kind: WireFixed64, Bytes: val})
+			if !fn(WireField{Number: fieldNum, Kind: WireFixed64, Bytes: val}) {
+				return
+			}
 
 		case codeBytes:
 			var (
@@ -129,7 +132,7 @@ func ParseWireFields(b []byte) []WireField {
 			shift = 0
 			for {
 				if idx >= total {
-					return fields
+					return
 				}
 				var (
 					by = b[idx]
@@ -141,32 +144,46 @@ func ParseWireFields(b []byte) []WireField {
 					break
 				}
 				if shift >= shiftLimit {
-					return fields
+					return
 				}
 			}
 			if strLen > uint64(total-idx) {
-				return fields
+				return
 			}
 			var (
 				val = b[idx : idx+int(strLen)]
 			)
 			idx += int(strLen)
-			fields = append(fields, WireField{Number: fieldNum, Kind: WireBytes, Bytes: val})
+			if !fn(WireField{Number: fieldNum, Kind: WireBytes, Bytes: val}) {
+				return
+			}
 
 		case codeFixed32:
 			if idx+int(sizeFixed32) > total {
-				return fields
+				return
 			}
 			var (
 				val = b[idx : idx+int(sizeFixed32)]
 			)
 			idx += int(sizeFixed32)
-			fields = append(fields, WireField{Number: fieldNum, Kind: WireFixed32, Bytes: val})
+			if !fn(WireField{Number: fieldNum, Kind: WireFixed32, Bytes: val}) {
+				return
+			}
 
 		default:
-			return fields
+			return
 		}
 	}
+}
 
+// ParseWireFields decodes a raw protobuf byte stream into wire fields.
+func ParseWireFields(b []byte) []WireField {
+	var (
+		fields = make([]WireField, 0, int(initFields))
+	)
+	ScanWireFields(b, func(f WireField) bool {
+		fields = append(fields, f)
+		return true
+	})
 	return fields
 }

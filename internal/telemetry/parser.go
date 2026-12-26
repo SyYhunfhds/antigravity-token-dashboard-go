@@ -76,29 +76,29 @@ var (
 
 // Turn represents a single decoded model generation turn.
 type Turn struct {
-	ConvoID              string    `json:"convo_id"`
+	ConvoID              string    `json:"-"`
 	StepIdx              int       `json:"step_idx"`
 	Timestamp            string    `json:"timestamp"`
 	ParsedAt             time.Time `json:"-"`
 	ModelID              string    `json:"model_id"`
 	ModelName            string    `json:"model_name,omitempty"`
-	ModelSlug            string    `json:"model_slug,omitempty"`
+	ModelSlug            string    `json:"-"`
 	QuotaTrack           string    `json:"quota_track,omitempty"`
 	PromptTokensUncached int64     `json:"prompt_tokens_uncached"`
 	CachedTokens         int64     `json:"cached_tokens"`
 	TotalInputTokens     int64     `json:"total_input_tokens"`
 	OutputTokensTotal    int64     `json:"output_tokens_total"`
 	ThinkingTokens       int64     `json:"thinking_tokens"`
-	AnswerTokens         int64     `json:"answer_tokens"`
+	AnswerTokens         int64     `json:"-"`
 	CacheHitRatioPct     float64   `json:"cache_hit_ratio_pct"`
 	ResponseID           string    `json:"response_id,omitempty"`
 	AgentID              string    `json:"-"`
 	SessionID            string    `json:"-"`
-	TTFTMs               *float64  `json:"ttft_ms"`
-	LatencyMs            *float64  `json:"latency_ms"`
-	EstimatedCostUSD     *float64  `json:"estimated_cost_usd"`
-	AvoidedCostUSD       *float64  `json:"avoided_cost_usd"`
-	IsOverage            bool      `json:"is_overage"`
+	TTFTMs               *float64  `json:"ttft_ms,omitempty"`
+	LatencyMs            *float64  `json:"latency_ms,omitempty"`
+	EstimatedCostUSD     *float64  `json:"estimated_cost_usd,omitempty"`
+	AvoidedCostUSD       *float64  `json:"-"`
+	IsOverage            bool      `json:"-"`
 }
 
 // TrajectoryMeta holds decoded conversation metadata from trajectory_metadata_blob.
@@ -199,24 +199,208 @@ func ExtractGenerationModel(data []byte) (string, string, bool) {
 	return "", "", false
 }
 
+// ExtractStepValue decodes token telemetry and wire latency in one zero-slice-allocation pass.
+func ExtractStepValue(metadata []byte) (Turn, bool) {
+	if len(metadata) == 0 {
+		return Turn{}, false
+	}
+
+	var (
+		hasUsage       bool
+		timestampISO   string
+		parsedAt       time.Time
+		hasCreated     bool
+		hasReq         bool
+		hasFirst       bool
+		hasDone        bool
+		tCreated       float64
+		tReq           float64
+		tFirst         float64
+		tDone          float64
+		f26            []float64
+		hasModelID     bool
+		modelID        uint64
+		uncachedPrompt int64
+		totalOutput    int64
+		cachedPrompt   int64
+		thinkingTokens int64
+		answerTokens   int64
+		agentID        string
+		sessionID      string
+		responseID     string
+	)
+
+	ScanWireFields(metadata, func(f WireField) bool {
+		if f.Kind != WireBytes {
+			return true
+		}
+		switch f.Number {
+		case int(fieldOne):
+			var (
+				sec    uint64
+				nanos  uint64
+				hasSec bool
+			)
+			ScanWireFields(f.Bytes, func(sf WireField) bool {
+				if sf.Kind != WireVarint {
+					return true
+				}
+				if sf.Number == int(fieldOne) {
+					sec = sf.Varint
+					hasSec = true
+				} else if sf.Number == int(fieldTwo) {
+					nanos = sf.Varint
+				}
+				return true
+			})
+			if hasSec || nanos > 0 {
+				tCreated = float64(sec) + float64(nanos)/float64(nsPerSec)
+				hasCreated = true
+			}
+			if timestampISO == "" && sec > 0 {
+				var (
+					dt = time.Unix(int64(sec), int64(nanos)).UTC()
+				)
+				{
+					parsedAt = dt
+					timestampISO = dt.Format(string(isoMicroLayout))
+				}
+			}
+		case int(fieldSix):
+			tReq, hasReq = parseTimestampField(f.Bytes)
+		case int(fieldSeven):
+			tFirst, hasFirst = parseTimestampField(f.Bytes)
+		case int(fieldEight):
+			tDone, hasDone = parseTimestampField(f.Bytes)
+		case int(fieldNine):
+			if !hasUsage {
+				ScanWireFields(f.Bytes, func(sf WireField) bool {
+					hasUsage = true
+					switch {
+					case sf.Number == int(fieldOne) && sf.Kind == WireVarint:
+						modelID = sf.Varint
+						hasModelID = true
+					case sf.Number == int(fieldTwo) && sf.Kind == WireVarint:
+						uncachedPrompt = int64(sf.Varint)
+					case sf.Number == int(fieldThree) && sf.Kind == WireVarint:
+						totalOutput = int64(sf.Varint)
+					case sf.Number == int(fieldFive) && sf.Kind == WireVarint:
+						cachedPrompt = int64(sf.Varint)
+					case sf.Number == int(fieldSeven) && sf.Kind == WireBytes:
+						agentID = string(sf.Bytes)
+					case sf.Number == int(fieldEight) && sf.Kind == WireBytes:
+						var (
+							sub1    []byte
+							sub2    []byte
+							hasSub1 bool
+							hasSub2 bool
+						)
+						ScanWireFields(sf.Bytes, func(s8 WireField) bool {
+							if s8.Kind != WireBytes {
+								return true
+							}
+							if s8.Number == int(fieldOne) {
+								sub1 = s8.Bytes
+								hasSub1 = true
+							} else if s8.Number == int(fieldTwo) {
+								sub2 = s8.Bytes
+								hasSub2 = true
+							}
+							return true
+						})
+						if hasSub2 {
+							sessionID = string(sub2)
+						} else if hasSub1 && string(sub1) != string(textSessionKey) {
+							sessionID = string(sub1)
+						} else {
+							var (
+								cleaned = reControlChars.ReplaceAllString(string(sf.Bytes), "")
+							)
+							sessionID = strings.TrimSpace(strings.ReplaceAll(cleaned, string(textSessionKey), ""))
+						}
+					case sf.Number == int(fieldNine) && sf.Kind == WireVarint:
+						thinkingTokens = int64(sf.Varint)
+					case sf.Number == int(fieldTen) && sf.Kind == WireVarint:
+						answerTokens = int64(sf.Varint)
+					case sf.Number == int(fieldEleven) && sf.Kind == WireBytes:
+						responseID = string(sf.Bytes)
+					}
+					return true
+				})
+			}
+		case int(fieldTwentySix):
+			if ts, ok := parseTimestampField(f.Bytes); ok && ts > float64(zeroThreshold) {
+				f26 = append(f26, ts)
+			} else {
+				ScanWireFields(f.Bytes, func(sf WireField) bool {
+					if sf.Kind != WireBytes {
+						return true
+					}
+					if tsSub, ok := parseTimestampField(sf.Bytes); ok && tsSub > float64(zeroThreshold) {
+						f26 = append(f26, tsSub)
+					} else {
+						ScanWireFields(sf.Bytes, func(ssf WireField) bool {
+							if ssf.Kind == WireBytes {
+								if tsNested, ok := parseTimestampField(ssf.Bytes); ok && tsNested > float64(zeroThreshold) {
+									f26 = append(f26, tsNested)
+								}
+							}
+							return true
+						})
+					}
+					return true
+				})
+			}
+		}
+		return true
+	})
+
+	if !hasUsage {
+		return Turn{}, false
+	}
+
+	var (
+		totalInput  = uncachedPrompt + cachedPrompt
+		cacheHitPct = float64(zeroThreshold)
+		midStr      = string(textUnknown)
+	)
+	if totalInput > 0 {
+		cacheHitPct = math.Round((float64(cachedPrompt)/float64(totalInput)*float64(pctScale))*float64(roundScale)) / float64(roundScale)
+	}
+	if answerTokens == 0 && totalOutput >= thinkingTokens {
+		answerTokens = totalOutput - thinkingTokens
+	}
+	if hasModelID {
+		midStr = strconv.FormatUint(modelID, int(decimalBase))
+	}
+
+	ttftMs, latencyMs := resolveLatencies(hasCreated, tCreated, hasReq, tReq, hasFirst, tFirst, hasDone, tDone, f26)
+	return Turn{
+		Timestamp:            timestampISO,
+		ParsedAt:             parsedAt,
+		ModelID:              midStr,
+		PromptTokensUncached: uncachedPrompt,
+		CachedTokens:         cachedPrompt,
+		TotalInputTokens:     totalInput,
+		OutputTokensTotal:    totalOutput,
+		ThinkingTokens:       thinkingTokens,
+		AnswerTokens:         answerTokens,
+		CacheHitRatioPct:     cacheHitPct,
+		ResponseID:           responseID,
+		AgentID:              agentID,
+		SessionID:            sessionID,
+		TTFTMs:               ttftMs,
+		LatencyMs:            latencyMs,
+	}, true
+}
+
 // ExtractStepData decodes both token telemetry and wire latency in a single protobuf pass.
 func ExtractStepData(metadata []byte) *Turn {
-	if len(metadata) == 0 {
+	turn, ok := ExtractStepValue(metadata)
+	if !ok {
 		return nil
 	}
-	var (
-		topFields = ParseWireFields(metadata)
-		turn      = extractTurnFields(topFields)
-	)
-	if turn == nil {
-		return nil
-	}
-	ttft, lat := extractLatencyFields(topFields)
-	{
-		turn.TTFTMs = ttft
-		turn.LatencyMs = lat
-	}
-	return turn
+	return &turn
 }
 
 // ExtractStepTelemetry decodes token usage and timestamp from steps.metadata.
@@ -376,9 +560,9 @@ func parseTimestampField(b []byte) (float64, bool) {
 		nanos  uint64
 		hasSec bool
 	)
-	for _, sf := range ParseWireFields(b) {
+	ScanWireFields(b, func(sf WireField) bool {
 		if sf.Kind != WireVarint {
-			continue
+			return true
 		}
 		if sf.Number == int(fieldOne) {
 			sec = sf.Varint
@@ -386,7 +570,8 @@ func parseTimestampField(b []byte) (float64, bool) {
 		} else if sf.Number == int(fieldTwo) {
 			nanos = sf.Varint
 		}
-	}
+		return true
+	})
 	if hasSec || nanos > 0 {
 		return float64(sec) + float64(nanos)/float64(nsPerSec), true
 	}
@@ -445,6 +630,16 @@ func extractLatencyFields(topFields []WireField) (*float64, *float64) {
 		}
 	}
 
+	return resolveLatencies(hasCreated, tCreated, hasReq, tReq, hasFirst, tFirst, hasDone, tDone, f26)
+}
+
+func resolveLatencies(
+	hasCreated bool, tCreated float64,
+	hasReq bool, tReq float64,
+	hasFirst bool, tFirst float64,
+	hasDone bool, tDone float64,
+	f26 []float64,
+) (*float64, *float64) {
 	var (
 		req         float64
 		hasReqFinal bool

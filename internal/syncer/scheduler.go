@@ -510,14 +510,34 @@ func writeOutputs(dir string, res *aggregator.ExportResult) error {
 	if err != nil {
 		return err
 	}
+	turnsJSON, err := res.TurnsJSON()
+	if err != nil {
+		return err
+	}
+	metaJSON, err := res.MetaJSON()
+	if err != nil {
+		return err
+	}
+	dataJS, err := res.DataJSBytes()
+	if err != nil {
+		return err
+	}
+	turnsJS, err := res.TurnsJSBytes()
+	if err != nil {
+		return err
+	}
+	metaJS, err := res.MetaJSBytes()
+	if err != nil {
+		return err
+	}
 	var (
 		files = map[assetFile][]byte{
-			fileDataJS:    res.DataJS,
-			fileTurnsJS:   res.TurnsJS,
-			fileMetaJS:    res.MetaJS,
+			fileDataJS:    dataJS,
+			fileTurnsJS:   turnsJS,
+			fileMetaJS:    metaJS,
 			fileDataJSON:  dataJSON,
-			fileMetaJSON:  res.MetaJSON(),
-			fileTurnsJSON: res.TurnsJSON(),
+			fileMetaJSON:  metaJSON,
+			fileTurnsJSON: turnsJSON,
 		}
 	)
 	for name, data := range files {

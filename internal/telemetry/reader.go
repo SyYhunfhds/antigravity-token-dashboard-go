@@ -31,7 +31,7 @@ type dsnParam string
 
 const (
 	dsnScheme   dsnParam = "file"
-	dsnReadOnly dsnParam = "mode=ro&_pragma=busy_timeout(5000)&_pragma=cache_size(-1024)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)"
+	dsnReadOnly dsnParam = "mode=ro&_pragma=busy_timeout(5000)"
 )
 
 type dbLabel string
@@ -43,7 +43,7 @@ const (
 	labelConvoDir  dbLabel = "conversations"
 	labelAnnotDir  dbLabel = "annotations"
 	labelSumDB     dbLabel = "conversation_summaries.db"
-	labelGlobDB    dbLabel = "*.db"
+	labelExtDB     dbLabel = ".db"
 	labelExtPbtxt  dbLabel = ".pbtxt"
 	labelCLISuf    dbLabel = "-cli"
 	labelIDESuf    dbLabel = "-ide"
@@ -62,7 +62,8 @@ const (
 	uriPrefixBack readerCap = 3
 	minURISize    readerCap = 8
 	stepTypeGen   readerCap = 15
-	maxPoolWorker readerCap = 2
+	maxPoolWorker readerCap = 12
+	initTurnsCap  readerCap = 64
 	maxOpenConn   readerCap = 1
 	maxIdleConn   readerCap = 0
 )
@@ -76,11 +77,9 @@ const (
 type sqlText string
 
 const (
-	sqlTrajBlob  sqlText = "SELECT data FROM trajectory_metadata_blob WHERE id = ? LIMIT 1"
-	sqlHasGenTbl sqlText = "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?"
-	sqlGenMeta   sqlText = "SELECT data FROM gen_metadata WHERE data IS NOT NULL"
-	sqlStepsGen  sqlText = "SELECT idx, metadata FROM steps WHERE step_type = ? ORDER BY idx ASC"
-	sqlShrinkMem sqlText = "PRAGMA shrink_memory"
+	sqlTrajBlob sqlText = "SELECT data FROM trajectory_metadata_blob WHERE id = ? LIMIT 1"
+	sqlGenMeta  sqlText = "SELECT data FROM gen_metadata WHERE data IS NOT NULL"
+	sqlStepsGen sqlText = "SELECT idx, metadata FROM steps WHERE step_type = ? ORDER BY idx ASC"
 )
 
 var (
@@ -507,13 +506,6 @@ func GetWorkspaceMapping(baseDir string) map[string]string {
 }
 
 func streamModelSlugs(ctx context.Context, sqlDB *sql.DB) map[string]string {
-	var (
-		count int
-	)
-	if err := sqlDB.QueryRowContext(ctx, string(sqlHasGenTbl), dao.GenMetadata.Table()).Scan(&count); err != nil || count == 0 {
-		return nil
-	}
-
 	rows, err := sqlDB.QueryContext(ctx, string(sqlGenMeta))
 	if err != nil {
 		return nil
@@ -590,7 +582,7 @@ func streamStepsSQL(ctx context.Context, sqlDB *sql.DB, convoID string) ([]Turn,
 	defer func() { _ = rows.Close() }()
 
 	var (
-		turns    []Turn
+		turns    = make([]Turn, 0, int(initTurnsCap))
 		idx      int
 		metaBlob []byte
 	)
@@ -599,10 +591,8 @@ func streamStepsSQL(ctx context.Context, sqlDB *sql.DB, convoID string) ([]Turn,
 		if err := rows.Scan(&idx, &metaBlob); err != nil {
 			return nil, err
 		}
-		var (
-			t = ExtractStepData(metaBlob)
-		)
-		if t == nil {
+		t, ok := ExtractStepValue(metaBlob)
+		if !ok {
 			continue
 		}
 		{
@@ -612,7 +602,7 @@ func streamStepsSQL(ctx context.Context, sqlDB *sql.DB, convoID string) ([]Turn,
 		if slug, ok := slugs[t.ModelID]; ok && slug != "" {
 			t.ModelSlug = slug
 		}
-		turns = append(turns, *t)
+		turns = append(turns, t)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -625,19 +615,13 @@ func readConvoOnce(dbPath string) (ConversationMeta, []Turn, error) {
 	var (
 		ctx     = context.Background()
 		convoID = strings.TrimSuffix(filepath.Base(dbPath), filepath.Ext(dbPath))
+		dsn     = sqliteReadOnlyDSN(dbPath)
 		lastErr error
 	)
 	for attempt := 0; attempt < int(maxRetry); attempt++ {
-		db, err := openReadOnlyGDB(dbPath)
+		sqlDB, err := sql.Open(string(driverSQLite), dsn)
 		if err != nil {
 			lastErr = err
-			time.Sleep(time.Duration(baseRetryWait) * time.Duration(1<<attempt))
-			continue
-		}
-		sqlDB, masterErr := db.GetCore().Master()
-		if masterErr != nil {
-			_ = db.Close(ctx)
-			lastErr = masterErr
 			time.Sleep(time.Duration(baseRetryWait) * time.Duration(1<<attempt))
 			continue
 		}
@@ -649,8 +633,7 @@ func readConvoOnce(dbPath string) (ConversationMeta, []Turn, error) {
 			meta = readTrajMetaSQL(ctx, sqlDB, convoID, dbPath)
 		)
 		turns, readErr := streamStepsSQL(ctx, sqlDB, convoID)
-		_, _ = sqlDB.ExecContext(ctx, string(sqlShrinkMem))
-		_ = db.Close(ctx)
+		_ = sqlDB.Close()
 		if readErr == nil {
 			return meta, turns, nil
 		}
@@ -690,26 +673,31 @@ func scanDBFiles(roots []string) []dbFileEntry {
 		var (
 			convDir = filepath.Join(root, string(labelConvoDir))
 		)
-		matches, err := filepath.Glob(filepath.Join(convDir, string(labelGlobDB)))
-		if err != nil || len(matches) == 0 {
+		dirEntries, err := os.ReadDir(convDir)
+		if err != nil || len(dirEntries) == 0 {
 			continue
 		}
-		for _, p := range matches {
-			st, err := os.Stat(p)
+		for _, de := range dirEntries {
+			if de.IsDir() {
+				continue
+			}
+			var (
+				name = de.Name()
+			)
+			if !strings.HasSuffix(strings.ToLower(name), string(labelExtDB)) {
+				continue
+			}
+			st, err := de.Info()
 			if err != nil || st.IsDir() {
 				continue
 			}
-			abs, err := filepath.Abs(p)
-			if err != nil {
-				abs = p
-			}
 			var (
-				name = filepath.Base(p)
-				cid  = strings.TrimSuffix(name, filepath.Ext(name))
+				p   = filepath.Join(convDir, name)
+				cid = strings.TrimSuffix(name, filepath.Ext(name))
 			)
 			entries = append(entries, dbFileEntry{
 				path:    p,
-				absPath: abs,
+				absPath: p,
 				baseDir: root,
 				convoID: cid,
 				mtime:   st.ModTime().UnixNano(),
@@ -743,6 +731,53 @@ func scanDBFiles(roots []string) []dbFileEntry {
 	return unique
 }
 
+func scanAnnotSet(baseDir string) map[string]struct{} {
+	dirEntries, err := os.ReadDir(filepath.Join(baseDir, string(labelAnnotDir)))
+	if err != nil || len(dirEntries) == 0 {
+		return nil
+	}
+	var (
+		set = make(map[string]struct{}, len(dirEntries))
+	)
+	for _, de := range dirEntries {
+		if de.IsDir() {
+			continue
+		}
+		var (
+			name = de.Name()
+		)
+		if strings.HasSuffix(name, string(labelExtPbtxt)) {
+			set[strings.TrimSuffix(name, string(labelExtPbtxt))] = struct{}{}
+		}
+	}
+	return set
+}
+
+func resolveTitle(convoID, baseDir string, annotSet map[string]struct{}, summaryTitles map[string]string) string {
+	if annotSet != nil {
+		if _, ok := annotSet[convoID]; ok {
+			var (
+				pbtxt = filepath.Join(baseDir, string(labelAnnotDir), convoID+string(labelExtPbtxt))
+			)
+			if t := readPbtxtTitle(pbtxt); t != "" {
+				return t
+			}
+		}
+	}
+	if summaryTitles != nil {
+		if t := summaryTitles[convoID]; t != "" {
+			return t
+		}
+	}
+	var (
+		short = convoID
+	)
+	if len(short) > int(shortIDLen) {
+		short = short[:shortIDLen]
+	}
+	return string(labelConvoPref) + short
+}
+
 // LoadAllConversations discovers and loads all local conversations using (path, mtime, size) caching
 // and a bounded parallel worker pool for cache misses. Returns loaded items and count of freshly parsed DBs.
 func LoadAllConversations(primaryDir string, extraDirs []string) ([]LoadedConvo, int, error) {
@@ -754,14 +789,20 @@ func LoadAllConversations(primaryDir string, extraDirs []string) ([]LoadedConvo,
 	}
 
 	var (
-		entries    = scanDBFiles(roots)
-		wsMappings = make(map[string]map[string]string, len(roots))
-		activeKeys = make(map[string]struct{}, len(entries))
-		results    = make([]LoadedConvo, len(entries))
-		missIdx    []int
+		entries       = scanDBFiles(roots)
+		wsMappings    = make(map[string]map[string]string, len(roots))
+		summaryTitles = make(map[string]map[string]string, len(roots))
+		annotSets     = make(map[string]map[string]struct{}, len(roots))
+		activeKeys    = make(map[string]struct{}, len(entries))
+		results       = make([]LoadedConvo, len(entries))
+		missIdx       []int
 	)
 	for _, root := range roots {
-		wsMappings[root] = GetWorkspaceMapping(root)
+		{
+			wsMappings[root] = GetWorkspaceMapping(root)
+			summaryTitles[root] = getConversationSummariesTitles(root)
+			annotSets[root] = scanAnnotSet(root)
+		}
 	}
 
 	convoCacheMu.Lock()
@@ -861,7 +902,7 @@ func LoadAllConversations(primaryDir string, extraDirs []string) ([]LoadedConvo,
 			}
 		}
 		{
-			item.Meta.Title = GetConversationTitle(e.convoID, e.baseDir)
+			item.Meta.Title = resolveTitle(e.convoID, e.baseDir, annotSets[e.baseDir], summaryTitles[e.baseDir])
 			item.Meta.LastModified = float64(e.mtime) / float64(nsPerSec)
 			item.Meta.SizeBytes = e.size
 		}

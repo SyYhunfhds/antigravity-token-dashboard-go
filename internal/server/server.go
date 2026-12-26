@@ -2,10 +2,8 @@ package server
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"fmt"
-	"io"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -13,7 +11,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"antigravity-token-dashboard-go/assets"
 	"antigravity-token-dashboard-go/internal/config"
@@ -65,27 +62,6 @@ const (
 	valMimeJS    hdrVal = "application/javascript; charset=utf-8"
 	valMimeJSON  hdrVal = "application/json; charset=utf-8"
 	valMimeHTML  hdrVal = "text/html; charset=utf-8"
-)
-
-type compressCap int
-
-const (
-	minGzipBytes  compressCap = 1024
-	maxPoolBufCap compressCap = 4 * 1024 * 1024
-)
-
-var (
-	gzipWriterPool = sync.Pool{
-		New: func() any {
-			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
-			return w
-		},
-	}
-	gzipBufPool = sync.Pool{
-		New: func() any {
-			return new(bytes.Buffer)
-		},
-	}
 )
 
 // Server wraps the GoFrame v2 HTTP server with embedded static assets and dashboard APIs.
@@ -285,44 +261,6 @@ func etagMatches(headerVal, etag string) bool {
 	return false
 }
 
-func writeGzipped(r *ghttp.Request, contentType hdrVal, raw []byte) {
-	var (
-		buf = gzipBufPool.Get().(*bytes.Buffer)
-		gw  = gzipWriterPool.Get().(*gzip.Writer)
-	)
-	buf.Reset()
-	gw.Reset(buf)
-	_, writeErr := gw.Write(raw)
-	closeErr := gw.Close()
-	gzipWriterPool.Put(gw)
-
-	if writeErr != nil || closeErr != nil {
-		if buf.Cap() <= int(maxPoolBufCap) {
-			gzipBufPool.Put(buf)
-		}
-		{
-			r.Response.Header().Set(string(hdrContentType), string(contentType))
-			r.Response.WriteHeader(http.StatusOK)
-			r.Response.Write(raw)
-		}
-		return
-	}
-
-	var (
-		compressed = make([]byte, buf.Len())
-	)
-	copy(compressed, buf.Bytes())
-	if buf.Cap() <= int(maxPoolBufCap) {
-		gzipBufPool.Put(buf)
-	}
-	{
-		r.Response.Header().Set(string(hdrContentType), string(contentType))
-		r.Response.Header().Set(string(hdrContentEnc), string(valGzip))
-		r.Response.WriteHeader(http.StatusOK)
-		r.Response.Write(compressed)
-	}
-}
-
 func (srv *Server) handleLiveAsset(name assetKey, contentType hdrVal) ghttp.HandlerFunc {
 	return func(r *ghttp.Request) {
 		var (
@@ -346,50 +284,52 @@ func (srv *Server) handleLiveAsset(name assetKey, contentType hdrVal) ghttp.Hand
 			return
 		}
 
-		var (
-			wantGzip = acceptsGzip(r)
-		)
-		if name == assetDataJSON {
-			if wantGzip && len(latest.DataJSONGzip) > 0 {
-				{
-					r.Response.Header().Set(string(hdrContentType), string(contentType))
-					r.Response.Header().Set(string(hdrContentEnc), string(valGzip))
-					r.Response.WriteHeader(http.StatusOK)
-					r.Response.Write(latest.DataJSONGzip)
-				}
-				return
-			}
-			raw, err := latest.DataJSON()
-			if err != nil {
-				r.Response.WriteStatus(http.StatusInternalServerError)
-				return
-			}
+		if acceptsGzip(r) {
 			{
 				r.Response.Header().Set(string(hdrContentType), string(contentType))
+				r.Response.Header().Set(string(hdrContentEnc), string(valGzip))
 				r.Response.WriteHeader(http.StatusOK)
-				r.Response.Write(raw)
+			}
+			var (
+				rawW = r.Response.RawWriter()
+			)
+			switch name {
+			case assetDataJSON:
+				_, _ = rawW.Write(latest.DataJSONGzip)
+			case assetTurnsJSON:
+				_, _ = rawW.Write(latest.TurnsJSONGzip)
+			case assetMetaJSON:
+				_, _ = rawW.Write(latest.MetaJSONGzip)
+			case assetDataJS:
+				_ = latest.WriteDataJSGzip(rawW)
+			case assetTurnsJS:
+				_ = latest.WriteTurnsJSGzip(rawW)
+			case assetMetaJS:
+				_ = latest.WriteMetaJSGzip(rawW)
 			}
 			return
 		}
 
 		var (
 			data []byte
+			err  error
 		)
 		switch name {
 		case assetDataJS:
-			data = latest.DataJS
+			data, err = latest.DataJSBytes()
 		case assetMetaJS:
-			data = latest.MetaJS
+			data, err = latest.MetaJSBytes()
 		case assetTurnsJS:
-			data = latest.TurnsJS
+			data, err = latest.TurnsJSBytes()
+		case assetDataJSON:
+			data, err = latest.DataJSON()
 		case assetMetaJSON:
-			data = latest.MetaJSON()
+			data, err = latest.MetaJSON()
 		case assetTurnsJSON:
-			data = latest.TurnsJSON()
+			data, err = latest.TurnsJSON()
 		}
-
-		if wantGzip && len(data) >= int(minGzipBytes) {
-			writeGzipped(r, contentType, data)
+		if err != nil {
+			r.Response.WriteStatus(http.StatusInternalServerError)
 			return
 		}
 		{
