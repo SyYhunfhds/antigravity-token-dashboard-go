@@ -71,6 +71,14 @@ type Options struct {
 	MinGap         time.Duration
 }
 
+// SyncState holds a snapshot of scheduler activity for status endpoints.
+type SyncState struct {
+	Syncing   bool
+	Uploading bool
+	Queued    bool
+	Revision  int
+}
+
 // Scheduler coordinates periodic and on-demand telemetry refreshes.
 type Scheduler struct {
 	opts       Options
@@ -84,6 +92,7 @@ type Scheduler struct {
 	lastDigest   [32]byte
 	hasDigest    bool
 	inProgress   bool
+	uploading    bool
 	queued       bool
 	lastStarted  time.Time
 	lastFinished time.Time
@@ -161,21 +170,37 @@ func (s *Scheduler) Latest() *aggregator.ExportResult {
 	return s.latest
 }
 
-func (s *Scheduler) Status() map[string]any {
+func (s *Scheduler) Status() SyncState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.statusLocked()
 }
 
-func (s *Scheduler) statusLocked() map[string]any {
-	return map[string]any{
-		"syncing":  s.inProgress,
-		"queued":   s.queued,
-		"revision": s.revision,
+func (s *Scheduler) statusLocked() SyncState {
+	return SyncState{
+		Syncing:   s.inProgress,
+		Uploading: s.uploading,
+		Queued:    s.queued,
+		Revision:  s.revision,
 	}
 }
 
-func (s *Scheduler) Request(force bool) map[string]any {
+func (s *Scheduler) runTeamSync(turns map[string][]telemetry.Turn, liveQuota *rpc.LiveQuotaSummary) {
+	if s.teamClient == nil {
+		return
+	}
+	s.mu.Lock()
+	s.uploading = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.uploading = false
+		s.mu.Unlock()
+	}()
+	s.teamClient.Sync(turns, liveQuota, s.cat)
+}
+
+func (s *Scheduler) Request(force bool) SyncState {
 	if force && s.teamClient != nil {
 		s.teamClient.ResetBackoff()
 	}
@@ -392,9 +417,7 @@ func (s *Scheduler) RunOnce() (*aggregator.ExportResult, error) {
 		digest = calcSyncDigest(loaded, supp, liveQuota, sharedQuota)
 	)
 	if prevRes != nil && hasHash && digest == prevHash && outputDir == "" {
-		if s.teamClient != nil {
-			s.teamClient.Sync(nil, liveQuota, s.cat)
-		}
+		s.runTeamSync(nil, liveQuota)
 		return prevRes, nil
 	}
 
@@ -442,9 +465,7 @@ func (s *Scheduler) RunOnce() (*aggregator.ExportResult, error) {
 	}
 
 	// 6. Team usage sync (best-effort) — consume turnsByConvo then release immediately
-	if s.teamClient != nil {
-		s.teamClient.Sync(turnsByConvo, liveQuota, s.cat)
-	}
+	s.runTeamSync(turnsByConvo, liveQuota)
 	{
 		turnsByConvo = nil
 		sessions = nil

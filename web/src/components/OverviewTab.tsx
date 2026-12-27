@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
-import { Eye, Home, RefreshCw, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Home, X } from 'lucide-react';
 import type {
+  ChartZoomRange,
   CurrencyMode,
   OverviewGrain,
   OverviewRangePreset,
@@ -11,21 +12,26 @@ import type {
   TurnsStore,
 } from '../types/telemetry';
 import {
-  OVERVIEW_HOUR_MS,
+  TEAM_ALL_GROUPS_ID,
   USAGE_CYCLE_SLACK_MS,
   aggregateFamilyOverview,
   aggregatePersonalOverview,
+  familyCycleBounds,
   overviewWindowBounds,
-  windowLabel,
 } from '../lib/usage';
 import { formatLocalDate, formatNumber } from '../lib/format';
-import { isOneOf, PREF_PREFIX, usePersistedState } from '../lib/storage';
+import { isOneOf, PREF_PREFIX, usePersistedState, writeStored } from '../lib/storage';
 import { QuotaCards } from './QuotaCards';
 import {
   DateRangePicker,
+  DEFAULT_PINNED_RANGES,
   DND_PRESET_MIME,
   DND_REORDER_MIME,
   OVERVIEW_DATE_PRESETS,
+  PINNED_RANGES_EVENT,
+  dedupePinnedRanges,
+  isPinnedPreset,
+  isPinnedRangeList,
 } from './DateRangePicker';
 import { ModelDistributionChart } from './ModelDistributionChart';
 import { TokenUsageTrend } from './TokenUsageTrend';
@@ -37,6 +43,7 @@ interface OverviewTabProps {
   turnsLoading: boolean;
   turnsError: boolean;
   teamUsage: TeamUsagePayload | null;
+  teamSnapshots: ReadonlyMap<string, TeamUsagePayload>;
   teamEnabled: boolean;
   scope: OverviewScope;
   onScopeChange: (scope: OverviewScope) => void;
@@ -45,10 +52,7 @@ interface OverviewTabProps {
   dark: boolean;
   currency: CurrencyMode;
   gbpRate: number;
-  stopped: boolean;
-  syncing: boolean;
   now: number;
-  onRefresh: () => void;
   onOpenProfile?: () => void;
 }
 
@@ -65,22 +69,7 @@ const VALID_RANGES = [
   'custom',
 ] as const;
 
-const VALID_PINNED = [
-  'today',
-  'yesterday',
-  'last24Hours',
-  '7days',
-  '14days',
-  '30days',
-  'thisMonth',
-  'lastMonth',
-  'cycle',
-] as const;
-
-const DEFAULT_PINNED_RANGES: readonly PinnedRangePreset[] = ['today', 'cycle'];
-
 const isOverviewRange = isOneOf(VALID_RANGES);
-const isPinnedPreset = isOneOf(VALID_PINNED);
 const isOverviewGrain = isOneOf(['hour', 'day'] as const);
 const isCustomDatePair = (v: unknown): v is { start: string; end: string } =>
   typeof v === 'object' &&
@@ -88,15 +77,13 @@ const isCustomDatePair = (v: unknown): v is { start: string; end: string } =>
   typeof (v as { start?: unknown }).start === 'string' &&
   typeof (v as { end?: unknown }).end === 'string';
 
-const isPinnedRangeList = (v: unknown): v is PinnedRangePreset[] =>
-  Array.isArray(v) && v.every((item) => isPinnedPreset(item));
-
 export function OverviewTab({
   data,
   turnsStore,
   turnsLoading,
   turnsError,
   teamUsage,
+  teamSnapshots,
   teamEnabled,
   scope,
   onScopeChange,
@@ -105,10 +92,7 @@ export function OverviewTab({
   dark,
   currency,
   gbpRate,
-  stopped,
-  syncing,
   now,
-  onRefresh,
   onOpenProfile,
 }: OverviewTabProps) {
   const [range, setRange] = usePersistedState<OverviewRangePreset>(
@@ -136,25 +120,48 @@ export function OverviewTab({
   );
   const [draggingPreset, setDraggingPreset] = useState<PinnedRangePreset | null>(null);
   const [dropActive, setDropActive] = useState(false);
+  const [zoomRange, setZoomRange] = useState<ChartZoomRange | null>(null);
+
+  // Sync pinned quick-ranges with UsageTimeBar
+  useEffect(() => {
+    const onSync = (event: Event) => {
+      const detail = (event as CustomEvent<PinnedRangePreset[]>).detail;
+      if (Array.isArray(detail)) {
+        setPinnedRanges(dedupePinnedRanges(detail));
+      }
+    };
+    window.addEventListener(PINNED_RANGES_EVENT, onSync);
+    return () => window.removeEventListener(PINNED_RANGES_EVENT, onSync);
+  }, [setPinnedRanges]);
+
+  const updatePinnedRanges = (updater: (prev: PinnedRangePreset[]) => PinnedRangePreset[]) => {
+    setPinnedRanges((prev) => {
+      const cleaned = dedupePinnedRanges(updater(prev));
+      writeStored(`${PREF_PREFIX}pinned_ranges`, cleaned);
+      window.dispatchEvent(new CustomEvent(PINNED_RANGES_EVENT, { detail: cleaned }));
+      return cleaned;
+    });
+  };
 
   const togglePin = (preset: PinnedRangePreset) => {
-    setPinnedRanges((prev) =>
+    updatePinnedRanges((prev) =>
       prev.includes(preset) ? prev.filter((item) => item !== preset) : [...prev, preset],
     );
   };
 
+  // P1.7: Never overwrite grain when selecting a pinned preset
   const selectPinnedRange = (preset: PinnedRangePreset) => {
+    if (preset === 'all') return;
     const def = OVERVIEW_DATE_PRESETS.find((p) => p.value === preset);
     if (!def) return;
     const nextRange = def.getRange();
     setRange(preset);
     setCustomDates(nextRange);
-    setGrain(def.defaultGrain);
   };
 
   const reorderPinned = (source: PinnedRangePreset, target: PinnedRangePreset) => {
     if (source === target) return;
-    setPinnedRanges((prev) => {
+    updatePinnedRanges((prev) => {
       const fromIdx = prev.indexOf(source);
       const toIdx = prev.indexOf(target);
       if (fromIdx < 0 || toIdx < 0) return prev;
@@ -165,10 +172,42 @@ export function OverviewTab({
     });
   };
 
+  const family = scope === 'family';
+  const teamGroups = teamUsage?.groups ?? [];
+  const ownGroup = teamUsage?.own_group || teamUsage?.group || teamGroups[0]?.id || '';
+  const isAllGroups = family && peekGroup === TEAM_ALL_GROUPS_ID && teamGroups.length > 1;
+  const activeViewedGroup = isAllGroups ? TEAM_ALL_GROUPS_ID : peekGroup || teamUsage?.group || ownGroup;
+  const isPeeking =
+    family &&
+    (isAllGroups ||
+      Boolean(teamUsage?.is_peeking) ||
+      (Boolean(peekGroup) && Boolean(ownGroup) && peekGroup !== ownGroup));
+
+  // Auto-reset zoom when query parameters or scope/group change
+  useEffect(() => {
+    setZoomRange(null);
+  }, [scope, activeViewedGroup, grain, range, customDates.start, customDates.end]);
+
+  const activeGroupSnapshot = useMemo(() => {
+    if (isAllGroups) return teamUsage;
+    if (activeViewedGroup && teamSnapshots.has(activeViewedGroup)) {
+      return teamSnapshots.get(activeViewedGroup) ?? teamUsage;
+    }
+    return teamUsage;
+  }, [isAllGroups, activeViewedGroup, teamSnapshots, teamUsage]);
+
   const computed = useMemo(() => {
-    const win = overviewWindowBounds(range, now, data, customDates);
+    const win =
+      range === 'cycle' && family && isPeeking
+        ? familyCycleBounds(now, {
+            isAllGroups,
+            activeGroup: activeViewedGroup,
+            teamUsage,
+            teamSnapshots,
+          })
+        : overviewWindowBounds(range, now, data, customDates);
+
     const tracks = win.tracks ? Object.values(win.tracks).filter((t) => t.confirmed) : null;
-    const family = scope === 'family';
     const cycleSlack = family ? 0 : USAGE_CYCLE_SLACK_MS;
     const start =
       tracks && tracks.length > 0
@@ -177,22 +216,44 @@ export function OverviewTab({
     const end = tracks ? now : Math.min(now, win.end ?? now);
     if (!tracks) win.end = end;
 
-    const longRange = end - start > 14 * 24 * OVERVIEW_HOUR_MS;
-    const hourDisabled = longRange && !family;
-    const effectiveGrain: OverviewGrain = hourDisabled ? 'day' : grain;
-
+    // P1.7: Never disable 按小时
+    const effectiveGrain: OverviewGrain = grain;
     const startDateStr = range === 'custom' ? customDates.start : formatLocalDate(start);
     const endDateStr = range === 'custom' ? customDates.end : formatLocalDate(end);
-    const cycleDescription = tracks ? windowLabel(win) : '';
 
     if (tracks && !tracks.length) {
+      if (isAllGroups && teamGroups.length > 1 && teamSnapshots.size < teamGroups.length) {
+        return {
+          startDateStr,
+          endDateStr,
+          effectiveGrain,
+          message: '正在读取全部家庭组数据…',
+          status: '',
+          buckets: [],
+          models: [],
+          groups: [],
+        };
+      }
+      if (isPeeking && !isAllGroups && activeViewedGroup && activeGroupSnapshot?.group !== activeViewedGroup) {
+        const targetName = teamGroups.find((item) => item.id === activeViewedGroup)?.name || '';
+        return {
+          startDateStr,
+          endDateStr,
+          effectiveGrain,
+          message: targetName ? `${targetName} · 正在读取…` : '正在读取家庭组数据…',
+          status: '',
+          buckets: [],
+          models: [],
+          groups: [],
+        };
+      }
       return {
         startDateStr,
         endDateStr,
-        hourDisabled,
         effectiveGrain,
-        cycleDescription,
-        message: '未读到有效的账号周期。可选择近 24 小时等范围查看已读取的记录。',
+        message: isPeeking
+          ? '所选家庭组暂未同步有效的账号周期。可选择近 24 小时等范围查看已读取的记录。'
+          : '未读到有效的账号周期。可选择近 24 小时等范围查看已读取的记录。',
         status: '',
         buckets: [],
         models: [],
@@ -201,13 +262,15 @@ export function OverviewTab({
     }
 
     if (family) {
-      const fam = aggregateFamilyOverview(teamUsage, teamEnabled, data, start, end, effectiveGrain, now, win);
+      const fam = aggregateFamilyOverview(teamUsage, teamEnabled, data, start, end, effectiveGrain, now, win, {
+        isAllGroups,
+        activeGroup: activeViewedGroup,
+        teamSnapshots,
+      });
       return {
         startDateStr,
         endDateStr,
-        hourDisabled,
         effectiveGrain,
-        cycleDescription,
         message: '',
         ...fam,
       };
@@ -217,9 +280,7 @@ export function OverviewTab({
       return {
         startDateStr,
         endDateStr,
-        hourDisabled,
         effectiveGrain,
-        cycleDescription,
         message: '所选日期还未到。',
         status: '',
         buckets: [],
@@ -232,9 +293,7 @@ export function OverviewTab({
       return {
         startDateStr,
         endDateStr,
-        hourDisabled,
         effectiveGrain,
-        cycleDescription,
         message: '还没有本地用量数据。打开 Antigravity 后等待看板同步。',
         status: '',
         buckets: [],
@@ -247,9 +306,7 @@ export function OverviewTab({
       return {
         startDateStr,
         endDateStr,
-        hourDisabled,
         effectiveGrain,
-        cycleDescription,
         message: turnsError ? '调用记录读取失败，等待下次同步。' : turnsLoading ? '正在读取调用记录…' : '正在准备调用记录…',
         status: '',
         buckets: [],
@@ -270,27 +327,54 @@ export function OverviewTab({
     return {
       startDateStr,
       endDateStr,
-      hourDisabled,
       effectiveGrain,
-      cycleDescription,
       message,
       status: '',
       ...agg,
     };
-  }, [range, customDates, grain, scope, now, data, turnsStore, turnsLoading, turnsError, teamUsage, teamEnabled]);
+  }, [
+    range,
+    customDates,
+    grain,
+    family,
+    isPeeking,
+    isAllGroups,
+    activeViewedGroup,
+    activeGroupSnapshot,
+    teamGroups,
+    teamSnapshots,
+    now,
+    data,
+    turnsStore,
+    turnsLoading,
+    turnsError,
+    teamUsage,
+    teamEnabled,
+  ]);
 
-  const family = scope === 'family';
-  const teamGroups = teamUsage?.groups ?? [];
-  const ownGroup = teamUsage?.own_group || teamUsage?.group || teamGroups[0]?.id || '';
-  const activeViewedGroup = peekGroup || teamUsage?.group || ownGroup;
-  const isPeeking = Boolean(teamUsage?.is_peeking) || (Boolean(peekGroup) && Boolean(ownGroup) && peekGroup !== ownGroup);
+  // Overview hides 'all' from its pinned pills
+  const overviewPinnedRanges = useMemo(
+    () => pinnedRanges.filter((presetKey) => presetKey !== 'all'),
+    [pinnedRanges],
+  );
 
   return (
     <div className="space-y-5">
-      <QuotaCards quotas={data?.quotas} currency={currency} gbpRate={gbpRate} now={now} />
+      <QuotaCards
+        quotas={data?.quotas}
+        currency={currency}
+        gbpRate={gbpRate}
+        now={now}
+        scope={scope}
+        teamUsage={activeGroupSnapshot}
+        activeGroup={activeViewedGroup}
+        isPeeking={isPeeking}
+        isAllGroups={isAllGroups}
+      />
 
       <div className="dash-card p-4">
         <div className="flex flex-wrap items-center gap-3">
+          {/* Time Range Picker + Pinned Pills */}
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">时间范围:</span>
             <DateRangePicker
@@ -305,10 +389,9 @@ export function OverviewTab({
                 setDropActive(false);
               }}
               onChange={({ startDate, endDate, preset }) => {
+                if (preset === 'all') return;
                 setRange(preset);
                 setCustomDates({ start: startDate, end: endDate });
-                const days = (Date.parse(endDate) - Date.parse(startDate)) / 86_400_000;
-                setGrain(preset === 'cycle' || days > 1 ? 'day' : 'hour');
               }}
             />
 
@@ -327,8 +410,8 @@ export function OverviewTab({
                 setDropActive(false);
                 setDraggingPreset(null);
                 const raw = e.dataTransfer.getData(DND_PRESET_MIME);
-                if (isPinnedPreset(raw)) {
-                  setPinnedRanges((prev) => (prev.includes(raw) ? prev : [...prev, raw]));
+                if (isPinnedPreset(raw) && raw !== 'all') {
+                  updatePinnedRanges((prev) => (prev.includes(raw) ? prev : [...prev, raw]));
                 }
               }}
               className={`flex min-h-8 flex-wrap items-center gap-2 rounded-lg py-0 transition-all ${
@@ -338,7 +421,7 @@ export function OverviewTab({
               }`}
               aria-label="收藏的时间范围快捷栏"
             >
-              {pinnedRanges.map((presetKey) => {
+              {overviewPinnedRanges.map((presetKey) => {
                 const def = OVERVIEW_DATE_PRESETS.find((p) => p.value === presetKey);
                 if (!def) return null;
                 const active = range === presetKey;
@@ -401,46 +484,93 @@ export function OverviewTab({
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={syncing || stopped}
-            onClick={onRefresh}
-            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            刷新
-          </button>
-
-          <div className="flex items-center gap-2">
+          {/* P0.1: Unified Scope & Family Group Switcher */}
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">数据范围:</span>
             <div
               role="group"
               aria-label="数据范围"
               className="inline-flex h-8 items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900"
             >
-              {(
-                [
-                  { value: 'personal', label: '个人' },
-                  { value: 'family', label: '家庭组' },
-                ] as const
-              ).map((opt) => (
+              <button
+                type="button"
+                aria-pressed={scope === 'personal'}
+                onClick={() => onScopeChange('personal')}
+                className={`inline-flex h-full cursor-pointer items-center rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                  scope === 'personal'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                个人
+              </button>
+
+              {teamGroups.length > 0 ? (
+                <>
+                  {teamGroups.map((g) => {
+                    const isOwn = g.id === ownGroup;
+                    const isActive = family && !isAllGroups && activeViewedGroup === g.id;
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        aria-pressed={isActive}
+                        title={isOwn ? `${g.name}（我的上报归属组）` : `只读查看 ${g.name}（不改变上报归属）`}
+                        onClick={() => {
+                          onScopeChange('family');
+                          onPeekGroupChange(isOwn ? '' : g.id);
+                        }}
+                        className={`inline-flex h-full cursor-pointer items-center gap-1 rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                          isActive
+                            ? isOwn
+                              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
+                              : 'bg-amber-500/15 text-amber-800 shadow-xs dark:bg-amber-500/20 dark:text-amber-200'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {isOwn && <Home className="h-3 w-3 shrink-0" />}
+                        <span>{g.name}</span>
+                      </button>
+                    );
+                  })}
+
+                  {teamGroups.length > 1 && (
+                    <button
+                      type="button"
+                      aria-pressed={isAllGroups}
+                      title="合并查看所有家庭组成员（不改变上报归属）"
+                      onClick={() => {
+                        onScopeChange('family');
+                        onPeekGroupChange(TEAM_ALL_GROUPS_ID);
+                      }}
+                      className={`inline-flex h-full cursor-pointer items-center rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                        isAllGroups
+                          ? 'bg-blue-500/15 text-blue-700 shadow-xs dark:bg-sky-500/20 dark:text-sky-200'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      全部
+                    </button>
+                  )}
+                </>
+              ) : (
                 <button
-                  key={opt.value}
                   type="button"
-                  aria-pressed={scope === opt.value}
-                  onClick={() => onScopeChange(opt.value)}
-                  className={`inline-flex h-full cursor-pointer items-center rounded-md px-3 text-xs font-medium transition-colors ${
-                    scope === opt.value
+                  aria-pressed={scope === 'family'}
+                  onClick={() => onScopeChange('family')}
+                  className={`inline-flex h-full cursor-pointer items-center rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                    scope === 'family'
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                   }`}
                 >
-                  {opt.label}
+                  家庭组
                 </button>
-              ))}
+              )}
             </div>
           </div>
 
+          {/* Granularity Toggle (P1.7: never disabled) */}
           <div className="ml-auto flex items-center gap-2">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">粒度:</span>
             <div
@@ -450,20 +580,19 @@ export function OverviewTab({
             >
               {(
                 [
-                  { value: 'hour', label: '按小时', disabled: computed.hourDisabled },
-                  { value: 'day', label: '按天', disabled: false },
+                  { value: 'hour', label: '按小时' },
+                  { value: 'day', label: '按天' },
                 ] as const
               ).map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
-                  disabled={opt.disabled}
                   aria-pressed={computed.effectiveGrain === opt.value}
-                  onClick={() => !opt.disabled && setGrain(opt.value)}
-                  className={`inline-flex h-full items-center rounded-md px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  onClick={() => setGrain(opt.value)}
+                  className={`inline-flex h-full cursor-pointer items-center rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors ${
                     computed.effectiveGrain === opt.value
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
-                      : 'cursor-pointer text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                   }`}
                 >
                   {opt.label}
@@ -472,58 +601,6 @@ export function OverviewTab({
             </div>
           </div>
         </div>
-
-        {/* Family Group Read-Only Quick Peek Strip */}
-        {family && teamGroups.length > 0 && (
-          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[var(--border-hairline)] pt-3">
-            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">查看家庭组:</span>
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="快捷切换家庭组">
-              {teamGroups.map((g) => {
-                const isOwn = g.id === ownGroup;
-                const isActive = g.id === activeViewedGroup;
-                return (
-                  <button
-                    key={g.id}
-                    type="button"
-                    aria-pressed={isActive}
-                    onClick={() => onPeekGroupChange(isOwn ? '' : g.id)}
-                    title={isOwn ? `${g.name}（我的上报归属组）` : `只读查看 ${g.name}（不改变上报归属）`}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                      isActive
-                        ? isOwn
-                          ? 'border-blue-600 bg-blue-600 text-white shadow-2xs dark:border-sky-500 dark:bg-sky-500/25 dark:text-sky-200'
-                          : 'border-amber-500 bg-amber-500/15 text-amber-800 shadow-2xs dark:border-amber-400/60 dark:text-amber-200'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-700'
-                    }`}
-                  >
-                    {isOwn && <Home className="h-3 w-3 shrink-0" />}
-                    <span>{g.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {isPeeking && (
-              <div className="ml-auto flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/12 px-2.5 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-300">
-                  <Eye className="h-3.5 w-3.5" />
-                  只读偷窥中 · 不上报
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onPeekGroupChange('')}
-                  className="cursor-pointer rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                >
-                  回到我的组
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {computed.cycleDescription && (
-          <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">{computed.cycleDescription}</p>
-        )}
       </div>
 
       {computed.message && (
@@ -536,7 +613,7 @@ export function OverviewTab({
         <div className="space-y-5">
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             <ModelDistributionChart
-              key={`model-dist-${scope}`}
+              key={`model-dist-${scope}-${activeViewedGroup}`}
               modelStats={computed.models}
               groupStats={computed.groups}
               family={family}
@@ -544,16 +621,18 @@ export function OverviewTab({
               gbpRate={gbpRate}
             />
             <TokenUsageTrend
-              key={`token-trend-${scope}`}
+              key={`token-trend-${scope}-${activeViewedGroup}`}
               trendData={computed.buckets}
               dark={dark}
               family={family}
               currency={currency}
               gbpRate={gbpRate}
+              zoomRange={zoomRange}
+              onZoomChange={setZoomRange}
             />
           </div>
           <WorkspaceUsageTrend
-            key={`workspace-trend-${scope}`}
+            key={`workspace-trend-${scope}-${activeViewedGroup}`}
             buckets={computed.buckets}
             groups={computed.groups}
             family={family}
@@ -561,8 +640,10 @@ export function OverviewTab({
             dark={dark}
             currency={currency}
             gbpRate={gbpRate}
-            canEditProfile={Boolean(onOpenProfile && teamUsage)}
+            canEditProfile={Boolean(onOpenProfile && teamUsage && !isPeeking)}
             onEditProfile={onOpenProfile}
+            zoomRange={zoomRange}
+            onZoomChange={setZoomRange}
           />
         </div>
       )}

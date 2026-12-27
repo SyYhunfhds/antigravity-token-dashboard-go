@@ -20,10 +20,17 @@ export function UsageKpiCards({
   gbpRate,
   onDiagnosticsClick,
 }: UsageKpiCardsProps) {
-  const { totals, incidents, waste, wasteCost } = summary;
+  const { totals, incidents, waste, wasteCost, actualWasteCost } = summary;
   const cacheHitRatio =
     totals.cacheInput > 0 ? `${((100 * totals.cacheMatched) / totals.cacheInput).toFixed(1)}%` : '—';
   const avgLatency = formatDurationZh(totals.timed > 0 ? totals.latency / totals.timed : null);
+  const actualCost = totals.actual_cost_usd ?? totals.cost_usd;
+  const stdCost = totals.cost_usd;
+  const hasDiffCost = actualCost != null && stdCost != null && Math.abs(actualCost - stdCost) > 1e-6;
+  const costSubtext = hasDiffCost
+    ? `标准 API ${formatMoneyFixed(stdCost, currency, gbpRate, 2)}`
+    : windowLabelText || '已按订阅倍率折算';
+  const effectiveWasteCost = actualWasteCost ?? wasteCost;
 
   const cards = [
     {
@@ -52,9 +59,9 @@ export function UsageKpiCards({
     },
     {
       id: 'cost',
-      title: 'API 折算金额',
-      value: unavailable ? '—' : formatMoneyFixed(totals.cost_usd, currency, gbpRate, 2),
-      subtext: unavailable || windowLabelText,
+      title: '订阅实际消耗',
+      value: unavailable ? '—' : formatMoneyFixed(actualCost, currency, gbpRate, 2),
+      subtext: unavailable || costSubtext,
       icon: Coins,
       badgeCls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
       valCls: 'text-emerald-600 dark:text-emerald-400',
@@ -66,7 +73,7 @@ export function UsageKpiCards({
       value: unavailable
         ? '—'
         : incidents.length > 0
-          ? formatMoneyFixed(wasteCost, currency, gbpRate, 2)
+          ? formatMoneyFixed(effectiveWasteCost, currency, gbpRate, 2)
           : avgLatency,
       subtext:
         unavailable ||

@@ -82,6 +82,7 @@ type GroupView struct {
 	Hourly       []json.RawMessage
 	CycleSplits  []json.RawMessage
 	MemberColors map[string]string
+	AccountQuota json.RawMessage
 }
 
 type peekEntry struct {
@@ -166,7 +167,7 @@ func (c *Client) OwnGroup(ctx context.Context) string {
 
 // ViewGroup returns either the own group's view or a strictly read-only peeked group view.
 // Peeking never modifies team-usage.db, never POSTs local usage, and never touches shared_quota.json.
-func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string) GroupView {
+func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string, force bool) GroupView {
 	c.mu.Lock()
 	_ = c.ensureProfile(ctx)
 	var (
@@ -188,7 +189,7 @@ func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string)
 		httpCli    = c.httpClient
 		entry      = c.peekMap[target]
 		now        = time.Now()
-		needPull   = !disabled && baseURL != "" && (entry == nil || now.Sub(entry.FetchedAt) >= time.Duration(PeekTTL))
+		needPull   = !disabled && baseURL != "" && (force || entry == nil || now.Sub(entry.FetchedAt) >= time.Duration(PeekTTL))
 		prevETag   string
 		prevCursor string
 		waitCh     chan struct{}
@@ -259,6 +260,7 @@ func (c *Client) ownViewLocked(knownRev string) GroupView {
 		view.Hourly = c.shared.Hourly
 		view.CycleSplits = c.shared.CycleSplits
 		view.MemberColors = copyOwnColors(c.shared.MemberColors, member, c.profile.Color)
+		view.AccountQuota = c.shared.AccountQuota
 	}
 	return view
 }
@@ -304,6 +306,7 @@ func (c *Client) peekViewLocked(groupID string, knownRev string) GroupView {
 		view.Hourly = data.Hourly
 		view.CycleSplits = data.CycleSplits
 		view.MemberColors = copyColors(data.MemberColors)
+		view.AccountQuota = data.AccountQuota
 	}
 	return view
 }

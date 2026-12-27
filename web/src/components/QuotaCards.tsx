@@ -1,12 +1,18 @@
 import { Clock, RotateCcw } from 'lucide-react';
-import type { CurrencyMode, QuotaTrack, QuotasData } from '../types/telemetry';
+import type { CurrencyMode, OverviewScope, QuotaTrack, QuotasData, TeamUsagePayload } from '../types/telemetry';
 import { formatCompactNumber, formatMoneyFixed, formatShortStamp } from '../lib/format';
+import { USAGE_WEEK_MS } from '../lib/usage';
 
 interface QuotaCardsProps {
   quotas?: QuotasData;
   currency: CurrencyMode;
   gbpRate: number;
   now: number;
+  scope?: OverviewScope;
+  teamUsage?: TeamUsagePayload | null;
+  activeGroup?: string;
+  isPeeking?: boolean;
+  isAllGroups?: boolean;
 }
 
 interface PaceInfo {
@@ -111,6 +117,7 @@ function formatCompactUpper(value: number): string {
 
 function SingleQuotaCard({
   heading,
+  headingMeta,
   logo,
   quota,
   currency,
@@ -118,6 +125,7 @@ function SingleQuotaCard({
   now,
 }: {
   heading: string;
+  headingMeta: string;
   logo: string;
   quota: QuotaTrack;
   currency: CurrencyMode;
@@ -165,6 +173,9 @@ function SingleQuotaCard({
         <div className="flex items-center gap-2 text-xs font-bold tracking-wider uppercase text-slate-700 dark:text-slate-200">
           <img src={`./assets/logos/${logo}.svg`} width={18} height={18} alt="" className="shrink-0" />
           <span>{heading}</span>
+          <span className="font-normal normal-case tracking-normal text-slate-400 dark:text-slate-500">
+            · {headingMeta}
+          </span>
         </div>
         {statusBadge && (
           <span
@@ -239,9 +250,11 @@ function SingleQuotaCard({
           <span className="font-mono-num">
             {active && pace
               ? `起始 ${formatShortStamp(pace.start)}`
-              : pace?.idle
-                ? '本周期尚未开始'
-                : '等待账号额度同步'}
+              : quota.all_groups_placeholder
+                ? '—'
+                : pace?.idle
+                  ? '本周期尚未开始'
+                  : '等待账号额度同步'}
           </span>
         </div>
 
@@ -275,14 +288,93 @@ function SingleQuotaCard({
   );
 }
 
-export function QuotaCards({ quotas, currency, gbpRate, now }: QuotaCardsProps) {
-  const geminiQuota = quotas?.providers?.gemini?.weekly || quotas?.weekly_cycle || quotas?.rolling_1w || {};
-  const claudeQuota = quotas?.providers?.claude_gpt?.weekly || {};
+function buildPeekQuota(
+  baseQuota: QuotaTrack | undefined,
+  bucketKey: string,
+  teamSnapshot: TeamUsagePayload | null | undefined,
+  activeGroup: string,
+  now: number,
+): QuotaTrack {
+  const capacity = baseQuota?.capacity_usd && baseQuota.capacity_usd > 0 ? baseQuota.capacity_usd : null;
+  if (!teamSnapshot || (activeGroup && teamSnapshot.group !== activeGroup)) {
+    return { capacity_usd: capacity, account_cycle: { known: false } };
+  }
+  const reading = teamSnapshot.account_quota?.buckets?.[bucketKey];
+  if (!reading || typeof reading.remaining_fraction !== 'number') {
+    return { capacity_usd: capacity, account_cycle: { known: false } };
+  }
+  const fraction = Math.max(0, Math.min(1, reading.remaining_fraction));
+  if (fraction >= 1 && !reading.reset_time) {
+    return {
+      capacity_usd: capacity,
+      remaining_pct: 100,
+      used_pct: 0,
+      quota_burn_usd: null,
+      total_processed_tokens: null,
+      account_cycle: { known: true, idle: true, source: 'team_shared' },
+    };
+  }
+  const end = reading.reset_time ? Date.parse(reading.reset_time) : NaN;
+  if (!Number.isFinite(end) || end <= now) {
+    return { capacity_usd: capacity, account_cycle: { known: false } };
+  }
+  const start = end - USAGE_WEEK_MS;
+  const remainingPct = fraction * 100;
+  return {
+    capacity_usd: capacity,
+    remaining_pct: remainingPct,
+    used_pct: 100 - remainingPct,
+    quota_burn_usd: null,
+    total_processed_tokens: null,
+    account_cycle: {
+      known: true,
+      idle: false,
+      start: new Date(start).toISOString(),
+      reset: new Date(end).toISOString(),
+      source: 'team_shared',
+    },
+  };
+}
+
+export function QuotaCards({
+  quotas,
+  currency,
+  gbpRate,
+  now,
+  scope = 'personal',
+  teamUsage,
+  activeGroup = '',
+  isPeeking = false,
+  isAllGroups = false,
+}: QuotaCardsProps) {
+  const baseGemini = quotas?.providers?.gemini?.weekly || quotas?.weekly_cycle || quotas?.rolling_1w || {};
+  const baseClaude = quotas?.providers?.claude_gpt?.weekly || {};
+
+  let geminiQuota: QuotaTrack = baseGemini;
+  let claudeQuota: QuotaTrack = baseClaude;
+  let headingMeta = '本周期';
+
+  if (scope === 'family' && isAllGroups) {
+    const empty: QuotaTrack = {
+      capacity_usd: null,
+      account_cycle: { known: false },
+      all_groups_placeholder: true,
+    };
+    geminiQuota = empty;
+    claudeQuota = empty;
+    headingMeta = '全部';
+  } else if (scope === 'family' && isPeeking) {
+    const groupName = teamUsage?.groups?.find((g) => g.id === activeGroup)?.name || activeGroup;
+    headingMeta = groupName ? `${groupName} · 本周期` : '本周期';
+    geminiQuota = buildPeekQuota(baseGemini, 'gemini_weekly', teamUsage, activeGroup, now);
+    claudeQuota = buildPeekQuota(baseClaude, 'claude_weekly', teamUsage, activeGroup, now);
+  }
 
   return (
     <section aria-label="账号整体配额状态" className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <SingleQuotaCard
-        heading="GEMINI • 本周"
+        heading="GEMINI"
+        headingMeta={headingMeta}
         logo="gemini"
         quota={geminiQuota}
         currency={currency}
@@ -290,7 +382,8 @@ export function QuotaCards({ quotas, currency, gbpRate, now }: QuotaCardsProps) 
         now={now}
       />
       <SingleQuotaCard
-        heading="CLAUDE & GPT • 本周"
+        heading="CLAUDE & GPT"
+        headingMeta={headingMeta}
         logo="claude"
         quota={claudeQuota}
         currency={currency}

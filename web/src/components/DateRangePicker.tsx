@@ -1,10 +1,45 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Calendar, ChevronDown, GripVertical, Star } from 'lucide-react';
-import type { OverviewRangePreset, PinnedRangePreset } from '../types/telemetry';
+import type { DateRangePreset, PinnedRangePreset } from '../types/telemetry';
 import { formatLocalDate } from '../lib/format';
+import { isOneOf } from '../lib/storage';
 
 export const DND_PRESET_MIME = 'application/x-antigravity-preset';
 export const DND_REORDER_MIME = 'application/x-antigravity-pinned-reorder';
+export const PINNED_RANGES_EVENT = 'antigravity:pinned-ranges-changed';
+
+export const VALID_PINNED_PRESETS = [
+  'all',
+  'today',
+  'yesterday',
+  'last24Hours',
+  '7days',
+  '14days',
+  '30days',
+  'thisMonth',
+  'lastMonth',
+  'cycle',
+] as const;
+
+export const DEFAULT_PINNED_RANGES: readonly PinnedRangePreset[] = ['today', 'cycle'];
+
+export const isPinnedPreset = isOneOf(VALID_PINNED_PRESETS);
+
+export function isPinnedRangeList(v: unknown): v is PinnedRangePreset[] {
+  return Array.isArray(v) && v.every((item) => isPinnedPreset(item));
+}
+
+export function dedupePinnedRanges(list: readonly PinnedRangePreset[]): PinnedRangePreset[] {
+  const seen = new Set<PinnedRangePreset>();
+  const out: PinnedRangePreset[] = [];
+  for (const item of list) {
+    if (isPinnedPreset(item) && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
 
 export interface DatePresetDef {
   label: string;
@@ -18,6 +53,13 @@ const tomorrowStr = () => {
   const d = new Date();
   d.setDate(d.getDate() + 1);
   return formatLocalDate(d.getTime());
+};
+
+export const ALL_TIME_PRESET: DatePresetDef = {
+  label: '全部时间',
+  value: 'all',
+  defaultGrain: 'day',
+  getRange: () => ({ start: '', end: '' }),
 };
 
 export const OVERVIEW_DATE_PRESETS: readonly DatePresetDef[] = [
@@ -115,18 +157,20 @@ export const OVERVIEW_DATE_PRESETS: readonly DatePresetDef[] = [
 interface DateRangePickerProps {
   startDate: string;
   endDate: string;
-  preset: OverviewRangePreset;
+  preset: DateRangePreset;
+  allowAll?: boolean;
   pinnedRanges: readonly PinnedRangePreset[];
   onTogglePin: (preset: PinnedRangePreset) => void;
   onDragPresetStart?: (preset: PinnedRangePreset) => void;
   onDragPresetEnd?: () => void;
-  onChange: (next: { startDate: string; endDate: string; preset: OverviewRangePreset }) => void;
+  onChange: (next: { startDate: string; endDate: string; preset: DateRangePreset }) => void;
 }
 
 export function DateRangePicker({
   startDate,
   endDate,
   preset,
+  allowAll = false,
   pinnedRanges,
   onTogglePin,
   onDragPresetStart,
@@ -136,9 +180,14 @@ export function DateRangePicker({
   const [open, setOpen] = useState(false);
   const [draftStart, setDraftStart] = useState(startDate);
   const [draftEnd, setDraftEnd] = useState(endDate);
-  const [draftPreset, setDraftPreset] = useState<OverviewRangePreset>(preset);
+  const [draftPreset, setDraftPreset] = useState<DateRangePreset>(preset);
   const [error, setError] = useState('');
   const containerRef = useRef<HTMLDivElement>(null);
+
+  const presets = useMemo(
+    () => (allowAll ? [ALL_TIME_PRESET, ...OVERVIEW_DATE_PRESETS] : OVERVIEW_DATE_PRESETS),
+    [allowAll],
+  );
 
   useEffect(() => {
     if (!open) {
@@ -168,7 +217,7 @@ export function DateRangePicker({
 
   const displayLabel = (() => {
     if (preset !== 'custom') {
-      const found = OVERVIEW_DATE_PRESETS.find((p) => p.value === preset);
+      const found = presets.find((p) => p.value === preset);
       if (found) return found.label;
     }
     if (startDate && endDate) {
@@ -180,6 +229,12 @@ export function DateRangePicker({
   })();
 
   const handleApply = () => {
+    if (draftPreset === 'all') {
+      setError('');
+      onChange({ startDate: '', endDate: '', preset: 'all' });
+      setOpen(false);
+      return;
+    }
     if (!draftStart || !draftEnd) {
       setError('请选择起止日期');
       return;
@@ -223,7 +278,7 @@ export function DateRangePicker({
             <span>点星标或拖拽置顶</span>
           </div>
           <div className="grid grid-cols-2 gap-1 p-2">
-            {OVERVIEW_DATE_PRESETS.map((p) => {
+            {presets.map((p) => {
               const active = draftPreset === p.value;
               const isPinned = pinnedRanges.includes(p.value);
               return (

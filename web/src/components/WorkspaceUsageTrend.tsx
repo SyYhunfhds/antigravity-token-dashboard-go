@@ -1,8 +1,9 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { Line } from 'react-chartjs-2';
-import type { ChartOptions } from 'chart.js';
-import type { CurrencyMode, DistributionRow, OverviewBucket } from '../types/telemetry';
+import type { Chart as ChartJS, ChartOptions } from 'chart.js';
+import type { ChartZoomRange, CurrencyMode, DistributionRow, OverviewBucket } from '../types/telemetry';
 import { currencySymbol, formatMoney, formatTokens, resolveSeriesColors } from '../lib/format';
+import { formatZoomSpan, useChartZoom } from '../lib/useChartZoom';
 import { isOneOf, PREF_PREFIX, usePersistedState } from '../lib/storage';
 import '../lib/chartSetup';
 
@@ -18,6 +19,8 @@ interface WorkspaceUsageTrendProps {
   gbpRate: number;
   canEditProfile?: boolean;
   onEditProfile?: () => void;
+  zoomRange?: ChartZoomRange | null;
+  onZoomChange?: (next: ChartZoomRange | null) => void;
 }
 
 export function WorkspaceUsageTrend({
@@ -30,12 +33,28 @@ export function WorkspaceUsageTrend({
   gbpRate,
   canEditProfile,
   onEditProfile,
+  zoomRange = null,
+  onZoomChange,
 }: WorkspaceUsageTrendProps) {
   const [metric, setMetric] = usePersistedState<'tokens' | 'cost'>(
     `${PREF_PREFIX}workspace_metric`,
     'tokens',
     isMetricMode,
   );
+
+  const chartRef = useRef<ChartJS<'line'> | null>(null);
+  const { containerRef, brush, currentRange, isZoomed, isPanning, onMouseDown, onDoubleClick } = useChartZoom({
+    total: buckets.length,
+    zoomRange,
+    onZoomChange: onZoomChange ?? (() => undefined),
+    chartRef,
+  });
+
+  const visibleBuckets = useMemo(
+    () => (currentRange ? buckets.slice(currentRange.start, currentRange.end + 1) : buckets),
+    [buckets, currentRange],
+  );
+  const zoomSpanText = useMemo(() => formatZoomSpan(buckets, currentRange), [buckets, currentRange]);
 
   const hasCostData = useMemo(
     () => buckets.some((b) => b.groupCosts && b.groupCosts.size > 0),
@@ -59,13 +78,13 @@ export function WorkspaceUsageTrend({
   const chartData = useMemo(() => {
     const resolved = resolveSeriesColors(visibleGroups);
     return {
-      labels: buckets.map((b) => b.date),
+      labels: visibleBuckets.map((b) => b.date),
       datasets: visibleGroups.map((group, idx) => {
         const color = resolved[idx];
         const fill = color.startsWith('#') ? `${color}20` : color.replace(')', ' / 0.15)');
         return {
           label: group.label,
-          data: buckets.map((b) =>
+          data: visibleBuckets.map((b) =>
             metric === 'cost'
               ? b.groupCosts?.get(group.key) ?? 0
               : b.groups?.get(group.key) ?? 0,
@@ -81,12 +100,13 @@ export function WorkspaceUsageTrend({
         };
       }),
     };
-  }, [buckets, visibleGroups, metric]);
+  }, [visibleBuckets, visibleGroups, metric]);
 
   const options: ChartOptions<'line'> = useMemo(
     () => ({
       responsive: true,
       maintainAspectRatio: false,
+      animation: isZoomed ? false : undefined,
       interaction: { intersect: false, mode: 'index' },
       plugins: {
         legend: {
@@ -133,15 +153,33 @@ export function WorkspaceUsageTrend({
         },
       },
     }),
-    [colors, metric, currency, gbpRate],
+    [colors, metric, currency, gbpRate, isZoomed],
   );
 
   return (
     <div className="dash-card min-w-0 p-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-          {family ? '家庭组成员用量' : '工作区用量 (Top 12)'}
-        </h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+            {family ? '家庭组成员用量' : '工作区用量 (Top 12)'}
+          </h3>
+          {isZoomed && (
+            <>
+              {zoomSpanText && (
+                <span className="font-mono-num rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  {zoomSpanText}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => onZoomChange?.(null)}
+                className="cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+              >
+                重置缩放
+              </button>
+            </>
+          )}
+        </div>
         <div className="flex items-center gap-2">
           {family && canEditProfile && (
             <button
@@ -195,9 +233,36 @@ export function WorkspaceUsageTrend({
           {status}
         </p>
       )}
-      <div className="h-64">
-        {visibleGroups.length > 0 && buckets.length > 0 ? (
-          <Line data={chartData} options={options} />
+      <div
+        ref={containerRef}
+        onMouseDown={onMouseDown}
+        onDoubleClick={onDoubleClick}
+        title="滚轮缩放时间轴 · 框选放大 · 缩放后拖拽平移 · 双击重置"
+        className={`relative h-64 select-none ${
+          visibleGroups.length > 0 && visibleBuckets.length > 0
+            ? isPanning
+              ? 'cursor-grabbing'
+              : isZoomed
+                ? 'cursor-grab'
+                : 'cursor-crosshair'
+            : ''
+        }`}
+      >
+        {visibleGroups.length > 0 && visibleBuckets.length > 0 ? (
+          <>
+            <Line ref={chartRef} data={chartData} options={options} />
+            {brush && brush.widthPx >= 4 && (
+              <div
+                className="pointer-events-none absolute border border-blue-500/80 bg-blue-500/15 dark:border-sky-400/80 dark:bg-sky-400/20"
+                style={{
+                  left: `${brush.leftPx}px`,
+                  width: `${brush.widthPx}px`,
+                  top: `${brush.topPx}px`,
+                  height: `${brush.heightPx}px`,
+                }}
+              />
+            )}
+          </>
         ) : (
           <div className="flex h-full items-center justify-center text-sm text-slate-500 dark:text-slate-400">
             {family ? '这段时间未收到成员用量。' : '暂无工作区记录'}

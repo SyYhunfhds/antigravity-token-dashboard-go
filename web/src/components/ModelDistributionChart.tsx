@@ -58,6 +58,11 @@ export function ModelDistributionChart({
   );
 
   const sliceColors = useMemo(() => resolveSeriesColors(displayStats), [displayStats]);
+  const memberColorMap = useMemo(() => {
+    const resolved = resolveSeriesColors(groupStats);
+    return new Map(groupStats.map((g, i) => [g.key, resolved[i]]));
+  }, [groupStats]);
+  const hideSwatches = family && activeView === 'group_ranking';
 
   const rowLabel = (item: DistributionRow, index: number) =>
     activeView === 'model_distribution' ? item.label : `#${index + 1} ${item.label}`;
@@ -172,15 +177,20 @@ export function ModelDistributionChart({
                                 }`}
                               />
                             )}
+                            {!hideSwatches && (
+                              <span
+                                className="inline-block h-2.5 w-2.5 shrink-0 rounded-xs"
+                                style={{ backgroundColor: sliceColors[idx] }}
+                              />
+                            )}
                             <span
-                              className="inline-block h-2.5 w-2.5 shrink-0 rounded-xs"
-                              style={{ backgroundColor: sliceColors[idx] }}
-                            />
-                            <span
+                              style={hideSwatches ? { color: sliceColors[idx] } : undefined}
                               className={`truncate ${
-                                item.breakdown.length > 0
-                                  ? 'text-blue-600 dark:text-blue-400'
-                                  : 'text-slate-900 dark:text-slate-100'
+                                hideSwatches
+                                  ? 'font-semibold'
+                                  : item.breakdown.length > 0
+                                    ? 'text-blue-600 dark:text-blue-400'
+                                    : 'text-slate-900 dark:text-slate-100'
                               }`}
                             >
                               {rowLabel(item, idx)}
@@ -223,7 +233,16 @@ export function ModelDistributionChart({
                                       className="border-t border-slate-100/80 dark:border-slate-800/70"
                                     >
                                       <td
-                                        className="max-w-[170px] truncate py-1.5 pl-7 pr-2 text-slate-700 dark:text-slate-300"
+                                        style={
+                                          family && activeView === 'model_distribution'
+                                            ? { color: memberColorMap.get(entry.key) }
+                                            : undefined
+                                        }
+                                        className={`max-w-[170px] truncate py-1.5 pl-7 pr-2 ${
+                                          family && activeView === 'model_distribution'
+                                            ? 'font-medium'
+                                            : 'text-slate-700 dark:text-slate-300'
+                                        }`}
                                         title={entry.label}
                                       >
                                         {entry.label}

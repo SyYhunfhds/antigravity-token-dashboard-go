@@ -5,17 +5,22 @@ import type {
   CurrencyMode,
   TelemetryConversation,
   TelemetryData,
+  UsageSubTab,
 } from '../types/telemetry';
 import type { UsageFilterValues, UsageSummaryResult } from '../lib/usage';
 import { formatMoneyFixed, formatNumber } from '../lib/format';
 import { isOneOf, PREF_PREFIX, usePersistedState } from '../lib/storage';
+import { UsageTimeBar } from './UsageTimeBar';
 import { UsageFilterBar } from './UsageFilterBar';
 import { UsageKpiCards } from './UsageKpiCards';
 import { UsageDonutPair, type DonutPanelSpec } from './UsageDonutPair';
+import { UsageCallsTable } from './UsageCallsTable';
 
 interface UsageTabProps {
   data: TelemetryData | null;
   filters: UsageFilterValues;
+  subTab: UsageSubTab;
+  onSubTabChange: (tab: UsageSubTab) => void;
   workspaceOptions: string[];
   modelOptions: string[];
   filteredRows: CallRow[];
@@ -28,12 +33,12 @@ interface UsageTabProps {
   onFilterReset: () => void;
   onExportCsv: () => void;
   onInspectSession: (convo: TelemetryConversation) => void;
+  onInspectById: (sessionId: string) => void;
 }
 
 type SortKey = 'title' | 'workspace' | 'turns' | 'input' | 'cache' | 'cost';
 
 const VALID_SORT_KEYS = ['title', 'workspace', 'turns', 'input', 'cache', 'cost'] as const;
-const isSubTab = isOneOf(['sessions', 'diagnostics'] as const);
 const isViewMode = isOneOf(['tree', 'flat'] as const);
 const isSessionSort = (v: unknown): v is { key: SortKey; asc: boolean } =>
   typeof v === 'object' &&
@@ -46,6 +51,8 @@ const PAGE_SIZE = 20;
 export function UsageTab({
   data,
   filters,
+  subTab,
+  onSubTabChange,
   workspaceOptions,
   modelOptions,
   filteredRows,
@@ -58,12 +65,8 @@ export function UsageTab({
   onFilterReset,
   onExportCsv,
   onInspectSession,
+  onInspectById,
 }: UsageTabProps) {
-  const [subTab, setSubTab] = usePersistedState<'sessions' | 'diagnostics'>(
-    `${PREF_PREFIX}usage_subtab`,
-    'sessions',
-    isSubTab,
-  );
   const [viewMode, setViewMode] = usePersistedState<'tree' | 'flat'>(
     `${PREF_PREFIX}sessions_view`,
     'tree',
@@ -122,16 +125,20 @@ export function UsageTab({
         case 'turns':
           return dir * ((a.turn_count ?? 0) - (b.turn_count ?? 0));
         case 'input': {
-          const aIn = viewMode === 'tree' ? a.tree_total_input_tokens ?? a.total_input_tokens ?? 0 : a.total_input_tokens ?? 0;
-          const bIn = viewMode === 'tree' ? b.tree_total_input_tokens ?? b.total_input_tokens ?? 0 : b.total_input_tokens ?? 0;
+          const aIn =
+            viewMode === 'tree' ? a.tree_total_input_tokens ?? a.total_input_tokens ?? 0 : a.total_input_tokens ?? 0;
+          const bIn =
+            viewMode === 'tree' ? b.tree_total_input_tokens ?? b.total_input_tokens ?? 0 : b.total_input_tokens ?? 0;
           return dir * (aIn - bIn);
         }
         case 'cache':
           return dir * ((a.cache_hit_ratio_pct ?? 0) - (b.cache_hit_ratio_pct ?? 0));
         case 'cost':
         default: {
-          const aCost = viewMode === 'tree' ? a.tree_total_cost_usd ?? a.estimated_cost_usd ?? -1 : a.estimated_cost_usd ?? -1;
-          const bCost = viewMode === 'tree' ? b.tree_total_cost_usd ?? b.estimated_cost_usd ?? -1 : b.estimated_cost_usd ?? -1;
+          const aCost =
+            viewMode === 'tree' ? a.tree_total_cost_usd ?? a.estimated_cost_usd ?? -1 : a.estimated_cost_usd ?? -1;
+          const bCost =
+            viewMode === 'tree' ? b.tree_total_cost_usd ?? b.estimated_cost_usd ?? -1 : b.estimated_cost_usd ?? -1;
           return dir * (aCost - bCost);
         }
       }
@@ -144,6 +151,7 @@ export function UsageTab({
   const safePage = Math.min(page, totalPages - 1);
   const pageItems = rootList.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
 
+  // Dynamically switch donut pair based on active sub-tab
   const donutPanels: DonutPanelSpec[] = useMemo(() => {
     if (subTab === 'diagnostics') {
       return [
@@ -199,17 +207,35 @@ export function UsageTab({
         },
       ];
     }
+    if (subTab === 'sessions') {
+      return [
+        {
+          id: 'usage-kinds',
+          title: '主会话 vs 子代理',
+          itemLabel: '层级',
+          items: unavailable ? [] : summary.kinds,
+          emptyText: unavailable,
+        },
+        {
+          id: 'usage-sessions',
+          title: '会话消耗分布',
+          itemLabel: '会话',
+          items: unavailable ? [] : summary.sessions,
+          emptyText: unavailable,
+        },
+      ];
+    }
     return [
       {
         id: 'usage-models',
-        title: '按模型分布',
+        title: '模型分布',
         itemLabel: '模型',
         items: unavailable ? [] : summary.models,
         emptyText: unavailable,
       },
       {
         id: 'usage-workspaces',
-        title: '按工作区分布',
+        title: '工作区分布',
         itemLabel: '工作区',
         items: unavailable ? [] : summary.workspaces,
         emptyText: unavailable,
@@ -233,20 +259,31 @@ export function UsageTab({
 
   return (
     <div className="space-y-5">
+      <UsageTimeBar
+        startDate={filters.startDate}
+        endDate={filters.endDate}
+        preset={filters.range}
+        onRangeChange={({ startDate, endDate, preset }) => {
+          setPage(0);
+          onFilterChange({ range: preset, startDate, endDate });
+        }}
+      />
+
       <UsageKpiCards
         summary={summary}
         windowLabelText={windowLabelText}
         unavailable={unavailable}
         currency={currency}
         gbpRate={gbpRate}
-        onDiagnosticsClick={() => setSubTab('diagnostics')}
+        onDiagnosticsClick={() => onSubTabChange('diagnostics')}
       />
+
+      <UsageDonutPair panels={donutPanels} currency={currency} gbpRate={gbpRate} />
 
       <UsageFilterBar
         filters={filters}
         workspaceOptions={workspaceOptions}
         modelOptions={modelOptions}
-        rangeHint={unavailable || windowLabelText}
         exportDisabled={!filteredRows.length}
         onChange={(patch) => {
           setPage(0);
@@ -259,45 +296,61 @@ export function UsageTab({
         onExportCsv={onExportCsv}
       />
 
-      <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'sessions'}
-          onClick={() => setSubTab('sessions')}
-          className={`cursor-pointer border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
-            subTab === 'sessions'
-              ? 'border-blue-600 text-slate-900 dark:border-sky-400 dark:text-white'
-              : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
-          }`}
-        >
-          会话列表
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'diagnostics'}
-          onClick={() => setSubTab('diagnostics')}
-          className={`inline-flex cursor-pointer items-center gap-2 border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
-            subTab === 'diagnostics'
-              ? 'border-blue-600 text-slate-900 dark:border-sky-400 dark:text-white'
-              : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
-          }`}
-        >
-          诊断
-          <span className="font-mono-num rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-            {summary.incidents.length}
-          </span>
-        </button>
+      {/* Pill Sub-Tabs */}
+      <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="使用记录子视图">
+        {(
+          [
+            { id: 'calls', label: '调用明细', badge: filteredRows.length },
+            { id: 'sessions', label: '会话与子代理', badge: undefined },
+            { id: 'diagnostics', label: '缓存与异常诊断', badge: summary.incidents.length },
+          ] as const
+        ).map((tab) => {
+          const active = subTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onSubTabChange(tab.id)}
+              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-colors ${
+                active
+                  ? 'border-blue-600 bg-blue-600 text-white shadow-2xs dark:border-sky-500 dark:bg-sky-500/25 dark:text-sky-200'
+                  : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:text-white'
+              }`}
+            >
+              <span>{tab.label}</span>
+              {tab.badge !== undefined && (
+                <span
+                  className={`font-mono-num rounded-full px-1.5 py-0.2 text-[11px] ${
+                    active
+                      ? 'bg-white/20 text-white dark:bg-sky-400/20 dark:text-sky-100'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {formatNumber(tab.badge)}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
-      <UsageDonutPair panels={donutPanels} currency={currency} gbpRate={gbpRate} />
+      {subTab === 'calls' && (
+        <UsageCallsTable
+          rows={filteredRows}
+          unavailable={unavailable}
+          currency={currency}
+          gbpRate={gbpRate}
+          onSessionClick={onInspectById}
+        />
+      )}
 
-      {subTab === 'sessions' ? (
+      {subTab === 'sessions' && (
         <div className="dash-card overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">会话列表</h3>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">会话与子代理</h3>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 点击表头排序，点击任意会话打开逐轮明细抽屉。
               </p>
@@ -547,7 +600,9 @@ export function UsageTab({
             </div>
           </div>
         </div>
-      ) : (
+      )}
+
+      {subTab === 'diagnostics' && (
         <div className="space-y-4">
           {summary.incidents.length === 0 ? (
             <div className="dash-card flex items-start gap-3 border-l-4 border-l-emerald-500 p-4">
@@ -571,8 +626,8 @@ export function UsageTab({
                 </span>
               </div>
               <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
-                共重复处理 <strong>{formatNumber(summary.waste)}</strong> 个未缓存 Token（等效 API 费用{' '}
-                <strong>{formatMoneyFixed(summary.wasteCost, currency, gbpRate, 2)}</strong>）。
+                共重复处理 <strong>{formatNumber(summary.waste)}</strong> 个未缓存 Token（订阅实际损耗{' '}
+                <strong>{formatMoneyFixed(summary.actualWasteCost ?? summary.wasteCost, currency, gbpRate, 2)}</strong>）。
               </p>
 
               <div className="mt-3 space-y-2">

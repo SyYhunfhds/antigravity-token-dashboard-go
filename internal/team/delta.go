@@ -37,12 +37,19 @@ const (
 	MinTuple  TupleIdx = 3
 )
 
+type NullToken string
+
+const (
+	NullLiteral NullToken = "null"
+)
+
 type snapData struct {
 	Members      []json.RawMessage
 	Rows         []json.RawMessage
 	Hourly       []json.RawMessage
 	CycleSplits  []json.RawMessage
 	MemberColors map[string]string
+	AccountQuota json.RawMessage
 }
 
 type wireGroup struct {
@@ -128,6 +135,11 @@ func applySnap(base snapData, snap wireSnap, delta bool) snapData {
 	}
 	if snap.MemberColors != nil {
 		out.MemberColors = copyColors(snap.MemberColors)
+	}
+	if len(snap.AccountQuota) > 0 && NullToken(strings.TrimSpace(string(snap.AccountQuota))) != NullLiteral {
+		out.AccountQuota = snap.AccountQuota
+	} else if delta && len(base.AccountQuota) > 0 {
+		out.AccountQuota = base.AccountQuota
 	}
 	if delta {
 		{

@@ -12,9 +12,10 @@ type SyncGetReq struct {
 }
 
 type SyncGetRes struct {
-	Syncing  bool `json:"syncing"`
-	Queued   bool `json:"queued"`
-	Revision int  `json:"revision"`
+	Syncing   bool `json:"syncing"`
+	Uploading bool `json:"uploading"`
+	Queued    bool `json:"queued"`
+	Revision  int  `json:"revision"`
 }
 
 type SyncPostReq struct {
@@ -23,9 +24,10 @@ type SyncPostReq struct {
 }
 
 type SyncPostRes struct {
-	Syncing  bool `json:"syncing"`
-	Queued   bool `json:"queued"`
-	Revision int  `json:"revision"`
+	Syncing   bool `json:"syncing"`
+	Uploading bool `json:"uploading"`
+	Queued    bool `json:"queued"`
+	Revision  int  `json:"revision"`
 }
 
 type ThemePostReq struct {
@@ -86,6 +88,7 @@ type TeamUsageGetReq struct {
 	g.Meta   `path:"/team-usage" method:"get" tags:"Dashboard" summary:"Get team usage view"`
 	Revision string `in:"query" p:"revision" json:"revision"`
 	Group    string `in:"query" p:"group" json:"group"`
+	Force    string `in:"query" p:"force" json:"force"`
 }
 
 type TeamUsageGetRes struct {
@@ -104,6 +107,7 @@ type TeamUsageGetRes struct {
 	Hourly       *[]json.RawMessage `json:"hourly,omitempty"`
 	CycleSplits  *[]json.RawMessage `json:"cycle_splits,omitempty"`
 	MemberColors *map[string]string `json:"member_colors,omitempty"`
+	AccountQuota *json.RawMessage   `json:"account_quota,omitempty"`
 }
 
 type TeamUsagePostReq struct {

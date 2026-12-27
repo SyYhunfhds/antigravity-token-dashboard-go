@@ -133,7 +133,7 @@ export function RatesTab({ pricingModels, currency, gbpRate }: RatesTabProps) {
         <div>
           <h2 className="text-base font-bold text-slate-900 dark:text-white">模型价格表</h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            各模型当前生效的官方 API 单价（/ 百万 Token，{currency}）与订阅额度扣费倍率。
+            已按订阅实际消耗倍率折算 · 单位：{currency === 'GBP' ? '英镑 (GBP)' : '美元 (USD)'} / 百万 Token
           </p>
         </div>
 
@@ -231,6 +231,29 @@ export function RatesTab({ pricingModels, currency, gbpRate }: RatesTabProps) {
                       ? m.quota_multiplier
                       : 1;
                 const cacheWrite = prices.prompt_cache_write ?? m.prompt_cache_write;
+                const renderRateCell = (base: number | undefined, accentCls: string, extraPad = '') => {
+                  const hasPositive = base != null && Number.isFinite(base) && base > 0;
+                  const scaled = hasPositive && mult > 1 ? base * mult : base;
+                  const primary = formatRatePrice(scaled, currency, gbpRate);
+                  const apiStr = hasPositive ? formatRatePrice(base, currency, gbpRate) : '';
+                  const tooltip =
+                    hasPositive && mult > 1
+                      ? `订阅实际 ${primary}（官方 API ${apiStr} × ${mult}）`
+                      : undefined;
+                  return (
+                    <td
+                      title={tooltip}
+                      className={`font-mono-num whitespace-nowrap py-3.5 text-right ${extraPad || 'px-3'}`}
+                    >
+                      <div className={accentCls}>{primary}</div>
+                      {hasPositive && mult > 1 && (
+                        <div className="mt-0.5 text-[11px] font-normal text-slate-400 dark:text-slate-500">
+                          API {apiStr}
+                        </div>
+                      )}
+                    </td>
+                  );
+                };
 
                 return (
                   <tr
@@ -287,7 +310,7 @@ export function RatesTab({ pricingModels, currency, gbpRate }: RatesTabProps) {
                     </td>
                     <td className="font-mono-num whitespace-nowrap px-3 py-3.5 text-right">
                       <span
-                        className={`inline-block rounded-full border px-2 py-0.5 text-xs font-semibold ${
+                        className={`inline-block min-w-[38px] rounded-full border px-2 py-0.5 text-center text-xs font-semibold ${
                           mult > 1
                             ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                             : 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
@@ -296,18 +319,10 @@ export function RatesTab({ pricingModels, currency, gbpRate }: RatesTabProps) {
                         {mult}×
                       </span>
                     </td>
-                    <td className="font-mono-num whitespace-nowrap px-3 py-3.5 text-right font-medium text-amber-700 dark:text-amber-400">
-                      {formatRatePrice(prices.prompt_uncached, currency, gbpRate)}
-                    </td>
-                    <td className="font-mono-num whitespace-nowrap px-3 py-3.5 text-right font-medium text-amber-700 dark:text-amber-400">
-                      {formatRatePrice(prices.prompt_cached, currency, gbpRate)}
-                    </td>
-                    <td className="font-mono-num whitespace-nowrap px-3 py-3.5 text-right text-slate-500 dark:text-slate-400">
-                      {formatRatePrice(cacheWrite, currency, gbpRate)}
-                    </td>
-                    <td className="font-mono-num whitespace-nowrap px-5 py-3.5 text-right font-medium text-amber-700 dark:text-amber-400">
-                      {formatRatePrice(prices.candidate_output, currency, gbpRate)}
-                    </td>
+                    {renderRateCell(prices.prompt_uncached, 'font-medium text-amber-700 dark:text-amber-400')}
+                    {renderRateCell(prices.prompt_cached, 'font-medium text-amber-700 dark:text-amber-400')}
+                    {renderRateCell(cacheWrite, 'text-slate-500 dark:text-slate-400')}
+                    {renderRateCell(prices.candidate_output, 'font-medium text-amber-700 dark:text-amber-400', 'px-5')}
                   </tr>
                 );
               })

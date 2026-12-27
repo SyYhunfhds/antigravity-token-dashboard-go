@@ -7,16 +7,16 @@ import (
 )
 
 func (c *ControllerV1) SyncGet(ctx context.Context, req *v1.SyncGetReq) (res *v1.SyncGetRes, err error) {
-	if !c.checkDashboardAction(ctx, "sync", false) {
+	if !c.checkDashboardAction(ctx, string(ActionSync), false) {
 		return nil, nil
 	}
-	st := c.sched.Status()
-	syncing, _ := st["syncing"].(bool)
-	queued, _ := st["queued"].(bool)
-	revision, _ := st["revision"].(int)
+	var (
+		st = c.sched.Status()
+	)
 	return &v1.SyncGetRes{
-		Syncing:  syncing,
-		Queued:   queued,
-		Revision: revision,
+		Syncing:   st.Syncing,
+		Uploading: st.Uploading,
+		Queued:    st.Queued,
+		Revision:  st.Revision,
 	}, nil
 }

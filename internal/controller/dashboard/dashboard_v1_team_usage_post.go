@@ -42,7 +42,7 @@ func (c *ControllerV1) TeamUsagePost(ctx context.Context, req *v1.TeamUsagePostR
 			c.sched.Request(true)
 		}
 		var (
-			view = c.teamCli.ViewGroup(ctx, "", "")
+			view = c.teamCli.ViewGroup(ctx, "", "", false)
 		)
 		c.writeJSON(ctx, http.StatusOK, toTeamRes(view))
 		return nil, nil

@@ -1,9 +1,11 @@
 export type ThemeMode = 'light' | 'dark';
 export type CurrencyMode = 'USD' | 'GBP';
-export type TabId = 'overview' | 'usage' | 'calls' | 'rates' | 'settings';
+export type TabId = 'overview' | 'usage' | 'rates' | 'settings';
+export type UsageSubTab = 'calls' | 'sessions' | 'diagnostics';
 export type OverviewScope = 'personal' | 'family';
 export type OverviewGrain = 'hour' | 'day';
-export type OverviewRangePreset =
+export type DateRangePreset =
+  | 'all'
   | 'today'
   | 'yesterday'
   | 'last24Hours'
@@ -15,10 +17,15 @@ export type OverviewRangePreset =
   | 'cycle'
   | 'custom';
 
-export type PinnedRangePreset = Exclude<OverviewRangePreset, 'custom'>;
-
-export type UsageRangePreset = 'all' | 'cycle' | '24h' | 'today' | '7d' | 'custom';
+export type OverviewRangePreset = Exclude<DateRangePreset, 'all'>;
+export type PinnedRangePreset = Exclude<DateRangePreset, 'custom'>;
+export type UsageRangePreset = DateRangePreset;
 export type HierarchyFilter = 'all' | 'main_only' | 'subagents_only';
+
+export interface ChartZoomRange {
+  start: number;
+  end: number;
+}
 
 export interface AccountCycle {
   idle?: boolean;
@@ -38,11 +45,12 @@ export interface QuotaTrack {
   live_desktop_sync?: boolean;
   remaining_pct?: number | null;
   used_pct?: number | null;
-  capacity_usd?: number;
-  quota_burn_usd?: number;
-  total_processed_tokens?: number;
-  total_input_tokens?: number;
-  total_output_tokens?: number;
+  capacity_usd?: number | null;
+  quota_burn_usd?: number | null;
+  total_processed_tokens?: number | null;
+  total_input_tokens?: number | null;
+  total_output_tokens?: number | null;
+  all_groups_placeholder?: boolean;
 }
 
 export interface QuotasData {
@@ -265,6 +273,16 @@ export type TeamCycleSplit = [
   ][],
 ];
 
+export interface TeamQuotaReading {
+  remaining_fraction?: number | null;
+  reset_time?: string | null;
+}
+
+export interface TeamAccountQuota {
+  updated_at?: number;
+  buckets?: Record<string, TeamQuotaReading | undefined>;
+}
+
 export interface TeamUsagePayload {
   nickname: string;
   member: string;
@@ -281,6 +299,7 @@ export interface TeamUsagePayload {
   rows?: TeamUsageRow[];
   hourly?: TeamUsageRow[];
   cycle_splits?: TeamCycleSplit[];
+  account_quota?: TeamAccountQuota | null;
 }
 
 export interface AutostartState {
@@ -302,6 +321,7 @@ export interface UpdateState {
 
 export interface SyncState {
   syncing?: boolean;
+  uploading?: boolean;
   queued?: boolean;
   revision?: number;
 }
@@ -325,9 +345,11 @@ export interface CallRow {
   cached: number | null;
   output: number | null;
   thinking: number;
+  answer: number | null;
   cacheHitPct: number | null;
   cost: number | null;
   actualCost: number | null;
+  multiplier: number;
   ttft: number | null;
   latency: number | null;
 }

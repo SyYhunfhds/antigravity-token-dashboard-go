@@ -3,13 +3,9 @@ import {
   Activity,
   BarChart3,
   Check,
-  ChevronLeft,
   ChevronRight,
-  ListFilter,
   Moon,
-  MoreHorizontal,
   Power,
-  RefreshCw,
   Settings,
   Sun,
   Tag,
@@ -26,6 +22,7 @@ import type {
   ThemeMode,
   TurnsStore,
   UpdateState,
+  UsageSubTab,
 } from './types/telemetry';
 import {
   fetchMeta,
@@ -43,10 +40,12 @@ import {
   triggerSync,
 } from './lib/api';
 import {
+  TEAM_ALL_GROUPS_ID,
   collectAllCallRows,
   effectiveTeamMemberColors,
   exportCallsToCsv,
   filterCallRows,
+  normalizeSwarmWorkspaces,
   summarizeUsage,
   turnsOfConvo,
   usageWindowBounds,
@@ -57,7 +56,6 @@ import { normalizeHexColor } from './lib/format';
 import { isBoolean, isOneOf, isString, PREF_PREFIX, readStored, usePersistedState, writeStored } from './lib/storage';
 import { OverviewTab } from './components/OverviewTab';
 import { UsageTab } from './components/UsageTab';
-import { CallsTab } from './components/CallsTab';
 import { RatesTab } from './components/RatesTab';
 import { SettingsTab } from './components/SettingsTab';
 import { TurnInspectorDrawer } from './components/TurnInspectorDrawer';
@@ -73,22 +71,23 @@ const DEFAULT_USAGE_FILTERS: UsageFilterValues = {
   search: '',
 };
 
-const NAV_ITEMS: { id: TabId; domId: string; hash: string; label: string; icon: typeof Activity; badge?: string }[] = [
-  { id: 'overview', domId: 'tab-now', hash: '#/now', label: '实时概览', icon: Activity, badge: '实时' },
-  { id: 'usage', domId: 'tab-sessions', hash: '#/sessions', label: '用量查询', icon: BarChart3 },
-  { id: 'calls', domId: 'tab-calls', hash: '#/calls', label: '调用记录', icon: ListFilter },
+const NAV_ITEMS: { id: TabId; domId: string; hash: string; label: string; icon: typeof Activity }[] = [
+  { id: 'overview', domId: 'tab-now', hash: '#/now', label: '实时概览', icon: Activity },
+  { id: 'usage', domId: 'tab-sessions', hash: '#/sessions', label: '使用记录', icon: BarChart3 },
   { id: 'rates', domId: 'tab-rates', hash: '#/rates', label: '模型价格', icon: Tag },
   { id: 'settings', domId: 'tab-settings', hash: '#/settings', label: '设置', icon: Settings },
 ];
 
-function parseTabFromHash(rawHash: string): TabId | null {
+const VISIBILITY_AUTO_SYNC_THROTTLE_MS = 45_000;
+
+function parseRouteFromHash(rawHash: string): { tab: TabId; subTab?: UsageSubTab } | null {
   const slug = rawHash.replace(/^#\/?/, '').split('/')[0].trim().toLowerCase();
   if (!slug) return null;
-  if (slug === 'settings' || slug === 'tab-settings') return 'settings';
-  if (slug === 'now' || slug === 'overview' || slug === 'tab-now') return 'overview';
-  if (slug === 'sessions' || slug === 'usage' || slug === 'tab-sessions') return 'usage';
-  if (slug === 'calls' || slug === 'tab-calls') return 'calls';
-  if (slug === 'rates' || slug === 'tab-rates') return 'rates';
+  if (slug === 'settings' || slug === 'tab-settings') return { tab: 'settings' };
+  if (slug === 'now' || slug === 'overview' || slug === 'tab-now') return { tab: 'overview' };
+  if (slug === 'sessions' || slug === 'usage' || slug === 'tab-sessions') return { tab: 'usage' };
+  if (slug === 'calls' || slug === 'tab-calls') return { tab: 'usage', subTab: 'calls' };
+  if (slug === 'rates' || slug === 'tab-rates') return { tab: 'rates' };
   return null;
 }
 
@@ -104,26 +103,63 @@ function getInitialTheme(): ThemeMode {
   return 'light';
 }
 
-const isTabId = isOneOf(['overview', 'usage', 'calls', 'rates', 'settings'] as const);
+const isTabId = isOneOf(['overview', 'usage', 'rates', 'settings'] as const);
+const isUsageSubTab = isOneOf(['calls', 'sessions', 'diagnostics'] as const);
 const isCurrencyMode = isOneOf(['USD', 'GBP'] as const);
 const isOverviewScope = isOneOf(['personal', 'family'] as const);
-const isUsageRange = isOneOf(['all', 'cycle', '24h', 'today', '7d', 'custom'] as const);
+const isUsageRange = isOneOf([
+  'all',
+  'today',
+  'yesterday',
+  'last24Hours',
+  '7days',
+  '14days',
+  '30days',
+  'thisMonth',
+  'lastMonth',
+  'cycle',
+  'custom',
+] as const);
 const isHierarchy = isOneOf(['all', 'main_only', 'subagents_only'] as const);
 
 type PersistedUsageFilters = Omit<UsageFilterValues, 'search'>;
 
-const isPersistedUsageFilters = (v: unknown): v is PersistedUsageFilters => {
-  if (typeof v !== 'object' || v === null) return false;
-  const o = v as Record<string, unknown>;
-  return (
-    isUsageRange(o.range) &&
-    typeof o.startDate === 'string' &&
-    typeof o.endDate === 'string' &&
-    typeof o.workspace === 'string' &&
-    typeof o.model === 'string' &&
-    isHierarchy(o.hierarchy)
-  );
-};
+function migrateLegacyRange(value: unknown): UsageFilterValues['range'] | null {
+  if (value === '24h') return 'last24Hours';
+  if (value === '7d') return '7days';
+  return isUsageRange(value) ? value : null;
+}
+
+function readInitialUsageFilters(): UsageFilterValues {
+  try {
+    const raw = window.localStorage.getItem(`${PREF_PREFIX}usage_filters`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const migratedRange = migrateLegacyRange(parsed.range);
+      if (
+        migratedRange &&
+        typeof parsed.startDate === 'string' &&
+        typeof parsed.endDate === 'string' &&
+        typeof parsed.workspace === 'string' &&
+        typeof parsed.model === 'string' &&
+        isHierarchy(parsed.hierarchy)
+      ) {
+        return {
+          range: migratedRange,
+          startDate: parsed.startDate,
+          endDate: parsed.endDate,
+          workspace: parsed.workspace,
+          model: parsed.model,
+          hierarchy: parsed.hierarchy,
+          search: '',
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_USAGE_FILTERS };
+}
 
 function getInitialCurrency(): CurrencyMode {
   const stored = readStored<CurrencyMode | null>(`${PREF_PREFIX}currency`, null, (v): v is CurrencyMode | null =>
@@ -147,24 +183,37 @@ function getInitialSidebarExpanded(): boolean {
 }
 
 function getInitialTab(): TabId {
-  // Always honor explicit URL hash first (e.g. #/settings from Windows tray)
-  const fromHash = parseTabFromHash(window.location.hash);
-  if (fromHash) return fromHash;
-  const stored = readStored<TabId | null>(`${PREF_PREFIX}active_tab`, null, (v): v is TabId | null => isTabId(v));
-  if (stored) return stored;
+  const fromHash = parseRouteFromHash(window.location.hash);
+  if (fromHash) return fromHash.tab;
+  const stored = readStored<string | null>(`${PREF_PREFIX}active_tab`, null, (v): v is string | null =>
+    typeof v === 'string',
+  );
+  if (stored === 'calls') return 'usage';
+  if (stored && isTabId(stored)) return stored;
   try {
     const legacy = localStorage.getItem('antigravity_active_tab_v2');
-    if (isTabId(legacy)) return legacy;
+    if (legacy === 'calls') return 'usage';
+    if (legacy && isTabId(legacy)) return legacy;
   } catch {
     // ignore
   }
   return 'overview';
 }
 
+function getInitialUsageSubTab(): UsageSubTab {
+  const fromHash = parseRouteFromHash(window.location.hash);
+  if (fromHash?.subTab) return fromHash.subTab;
+  const stored = readStored<UsageSubTab | null>(`${PREF_PREFIX}usage_subtab_v2`, null, (v): v is UsageSubTab | null =>
+    isUsageSubTab(v),
+  );
+  return stored ?? 'calls';
+}
+
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [currency, setCurrency] = useState<CurrencyMode>(getInitialCurrency);
   const [activeTab, setActiveTab] = useState<TabId>(getInitialTab);
+  const [usageSubTab, setUsageSubTab] = useState<UsageSubTab>(getInitialUsageSubTab);
   const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(getInitialSidebarExpanded);
 
   const [data, setData] = useState<TelemetryData | null>(null);
@@ -183,29 +232,17 @@ export function App() {
     '',
     isString,
   );
-  const [usageFilters, setUsageFilters] = useState<UsageFilterValues>(() => {
-    const saved = readStored<PersistedUsageFilters>(
-      `${PREF_PREFIX}usage_filters`,
-      {
-        range: DEFAULT_USAGE_FILTERS.range,
-        startDate: DEFAULT_USAGE_FILTERS.startDate,
-        endDate: DEFAULT_USAGE_FILTERS.endDate,
-        workspace: DEFAULT_USAGE_FILTERS.workspace,
-        model: DEFAULT_USAGE_FILTERS.model,
-        hierarchy: DEFAULT_USAGE_FILTERS.hierarchy,
-      },
-      isPersistedUsageFilters,
-    );
-    return { ...saved, search: '' };
-  });
+  const [usageFilters, setUsageFilters] = useState<UsageFilterValues>(readInitialUsageFilters);
   const [inspectedConvo, setInspectedConvo] = useState<TelemetryConversation | null>(null);
 
   const [syncing, setSyncing] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [stopped, setStopped] = useState(false);
   const [stopMessage, setStopMessage] = useState('');
 
   const [teamEnabled, setTeamEnabled] = useState<boolean>(() => isLocalLiveHost());
   const [teamUsage, setTeamUsage] = useState<TeamUsagePayload | null>(null);
+  const [teamSnapshots, setTeamSnapshots] = useState<Map<string, TeamUsagePayload>>(() => new Map());
   const [teamGroupSaving, setTeamGroupSaving] = useState(false);
   const [teamGroupStatus, setTeamGroupStatus] = useState('');
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -221,12 +258,18 @@ export function App() {
   const overflowRef = useRef<HTMLDivElement>(null);
   const lastShaRef = useRef<string | null>(null);
   const lastRevisionRef = useRef<string | number | null>(null);
-  const teamRevRef = useRef<string | undefined>(undefined);
+  const teamRevMapRef = useRef<Map<string, string>>(new Map());
+  const teamUsageRef = useRef<TeamUsagePayload | null>(null);
+  const teamSnapshotsRef = useRef<Map<string, TeamUsagePayload>>(new Map());
+  const prefetchBusyRef = useRef<string | null>(null);
+  const lastAutoSyncRef = useRef<number>(0);
+
+  teamUsageRef.current = teamUsage;
+  teamSnapshotsRef.current = teamSnapshots;
 
   const gbpRate = data?.summary?.gbp_per_usd ?? 0.79;
   const isDemo = Boolean(data?.summary?.is_demo);
 
-  // Sync theme to DOM + localStorage + backend
   const applyTheme = useCallback((next: ThemeMode, persistBackend = true) => {
     setTheme(next);
     document.documentElement.setAttribute('data-theme', next);
@@ -257,6 +300,11 @@ export function App() {
     writeStored(`${PREF_PREFIX}currency`, next);
   };
 
+  const handleUsageSubTabChange = useCallback((next: UsageSubTab) => {
+    setUsageSubTab(next);
+    writeStored(`${PREF_PREFIX}usage_subtab_v2`, next);
+  }, []);
+
   const switchTab = useCallback((tab: TabId, updateHash = true) => {
     setActiveTab(tab);
     writeStored(`${PREF_PREFIX}active_tab`, tab);
@@ -275,27 +323,57 @@ export function App() {
 
   useEffect(() => {
     const onHashChange = () => {
-      const next = parseTabFromHash(window.location.hash);
-      if (next) switchTab(next, false);
+      const route = parseRouteFromHash(window.location.hash);
+      if (!route) return;
+      switchTab(route.tab, false);
+      if (route.subTab) handleUsageSubTabChange(route.subTab);
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, [switchTab]);
+  }, [switchTab, handleUsageSubTabChange]);
 
-  const toggleSidebar = () => {
+  const toggleSidebar = useCallback(() => {
     setSidebarExpanded((prev) => {
       const next = !prev;
       writeStored(`${PREF_PREFIX}sidebar_expanded`, next);
       return next;
     });
-  };
+  }, []);
+
+  // P1.6: Ctrl+B / Cmd+B sidebar toggle shortcut (ignoring editable inputs)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 'b') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      toggleSidebar();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toggleSidebar]);
+
+  // Sync document.title with active page
+  const activePageTitle = NAV_ITEMS.find((n) => n.id === activeTab)?.label || '用量看板';
+  useEffect(() => {
+    document.title = `${activePageTitle} · Antigravity 用量看板`;
+  }, [activePageTitle]);
 
   useEffect(() => {
     const { search: _ignored, ...persistable } = usageFilters;
-    writeStored(`${PREF_PREFIX}usage_filters`, persistable);
+    writeStored<PersistedUsageFilters>(`${PREF_PREFIX}usage_filters`, persistable);
   }, [usageFilters]);
 
-  // Load full telemetry payload + turns
+  // Load full telemetry payload + turns (with P0.5 swarm normalization)
   const loadFullTelemetry = useCallback(async () => {
     const [latestMeta, latestData] = await Promise.all([fetchMeta(), fetchTelemetryData()]);
     if (latestMeta) {
@@ -304,8 +382,12 @@ export function App() {
       lastRevisionRef.current = latestMeta.revision ?? null;
     }
     if (latestData) {
+      normalizeSwarmWorkspaces(latestData);
       setData(latestData);
-      if (latestData.turns_revision || (latestData.conversations?.length && latestData.conversations.every((c) => !c.turns?.length))) {
+      if (
+        latestData.turns_revision ||
+        (latestData.conversations?.length && latestData.conversations.every((c) => !c.turns?.length))
+      ) {
         setTurnsLoading(true);
         setTurnsError(false);
         const loadedTurns = await fetchTurnsData(latestData.turns_revision);
@@ -316,44 +398,144 @@ export function App() {
     }
   }, []);
 
+  const mergeTeamPayload = useCallback(
+    (prev: TeamUsagePayload | null, incoming: TeamUsagePayload): TeamUsagePayload => {
+      const hasSnap = Array.isArray(incoming.rows) || Array.isArray(incoming.hourly);
+      const sameGroup = !prev || prev.group === incoming.group;
+      const base = sameGroup ? prev : null;
+      return {
+        ...base,
+        ...incoming,
+        hourly: hasSnap ? incoming.hourly : base?.hourly,
+        rows: hasSnap ? incoming.rows : base?.rows,
+        cycle_splits: hasSnap ? incoming.cycle_splits : base?.cycle_splits,
+        member_colors: hasSnap ? incoming.member_colors : base?.member_colors,
+        account_quota: hasSnap ? incoming.account_quota : base?.account_quota,
+        groups: incoming.groups ?? prev?.groups ?? null,
+      };
+    },
+    [],
+  );
+
+  const rememberSnapshot = useCallback((snap: TeamUsagePayload) => {
+    if (!snap.group || (!Array.isArray(snap.rows) && !Array.isArray(snap.hourly))) return;
+    if (snap.revision) {
+      teamRevMapRef.current.set(snap.group, snap.revision);
+    }
+    setTeamSnapshots((prev) => {
+      const next = new Map(prev);
+      next.set(snap.group!, snap);
+      return next;
+    });
+  }, []);
+
+  const warmAlternateGroup = useCallback(
+    async (baseUsage: TeamUsagePayload, activeGroup: string) => {
+      if (document.hidden || !teamEnabled || stopped || prefetchBusyRef.current) return;
+      const groups = baseUsage.groups ?? [];
+      if (groups.length < 2) return;
+      const ownGroup = baseUsage.own_group || baseUsage.group || groups[0]?.id || '';
+      const target =
+        groups.find((g) => g.id === ownGroup && g.id !== activeGroup && !teamSnapshotsRef.current.has(g.id)) ||
+        groups.find((g) => g.id !== activeGroup && !teamSnapshotsRef.current.has(g.id));
+      if (!target) return;
+
+      prefetchBusyRef.current = target.id;
+      try {
+        const res = await getTeamUsage(undefined, target.id === ownGroup ? undefined : target.id, false);
+        if (res.data) {
+          const merged = mergeTeamPayload(teamSnapshotsRef.current.get(target.id) ?? null, res.data);
+          rememberSnapshot(merged);
+        }
+      } catch {
+        // ignore prefetch errors
+      } finally {
+        if (prefetchBusyRef.current === target.id) prefetchBusyRef.current = null;
+      }
+    },
+    [teamEnabled, stopped, mergeTeamPayload, rememberSnapshot],
+  );
+
   const refreshTeamUsage = useCallback(
-    async (overrideGroup?: string) => {
+    async (overrideGroup?: string, force = false) => {
       if (!teamEnabled || stopped) return;
       const targetGroup = overrideGroup !== undefined ? overrideGroup : peekGroup;
+      const curUsage = teamUsageRef.current;
+      const groups = curUsage?.groups ?? [];
+      const ownGroup = curUsage?.own_group || curUsage?.group || groups[0]?.id || '';
+
+      // P0.1: All-groups mode fetches every group in parallel
+      if (targetGroup === TEAM_ALL_GROUPS_ID && groups.length > 1) {
+        try {
+          const results = await Promise.all(
+            groups.map(async (g) => {
+              const rev = force ? undefined : teamRevMapRef.current.get(g.id);
+              const queryGroup = g.id === ownGroup ? undefined : g.id;
+              const res = await getTeamUsage(rev, queryGroup, force);
+              return { group: g, res };
+            }),
+          );
+          if (results.some((r) => r.res.status === 404)) {
+            setTeamEnabled(false);
+            return;
+          }
+          for (const { group, res } of results) {
+            if (res.data) {
+              const prevSnap = teamSnapshotsRef.current.get(group.id) ?? null;
+              const merged = mergeTeamPayload(prevSnap, res.data);
+              rememberSnapshot(merged);
+              if (group.id === ownGroup) {
+                setTeamUsage(merged);
+              }
+            }
+          }
+        } catch {
+          // keep last snapshots
+        }
+        return;
+      }
+
       try {
-        const res = await getTeamUsage(teamRevRef.current, targetGroup || undefined);
+        const effectiveKey = targetGroup || ownGroup || '__own__';
+        const knownRev = force ? undefined : teamRevMapRef.current.get(effectiveKey);
+        const queryGroup = targetGroup && targetGroup !== ownGroup ? targetGroup : undefined;
+        const res = await getTeamUsage(knownRev, queryGroup, force);
         if (res.status === 304) return;
         if (res.status === 404) {
           setTeamEnabled(false);
           return;
         }
         if (res.data) {
-          teamRevRef.current = res.data.revision;
-          setTeamUsage((prev) => {
-            const hasSnap = Array.isArray(res.data!.rows) || Array.isArray(res.data!.hourly);
-            return {
-              ...prev,
-              ...res.data!,
-              hourly: hasSnap ? res.data!.hourly : prev?.hourly,
-              rows: hasSnap ? res.data!.rows : prev?.rows,
-              cycle_splits: hasSnap ? res.data!.cycle_splits : prev?.cycle_splits,
-              member_colors: hasSnap ? res.data!.member_colors : prev?.member_colors,
-              groups: res.data!.groups ?? prev?.groups ?? null,
-            };
-          });
+          const groupKey = res.data.group || effectiveKey;
+          const prevSnap = teamSnapshotsRef.current.get(groupKey) ?? teamUsageRef.current;
+          const merged = mergeTeamPayload(prevSnap, res.data);
+          if (merged.revision) {
+            teamRevMapRef.current.set(groupKey, merged.revision);
+          }
+          setTeamUsage(merged);
+          rememberSnapshot(merged);
+          void warmAlternateGroup(merged, groupKey);
         }
       } catch {
         setTeamUsage((prev) => (prev ? { ...prev, status: '本机后台连接失败，显示上次同步的数据' } : prev));
       }
     },
-    [teamEnabled, stopped, peekGroup],
+    [teamEnabled, stopped, peekGroup, mergeTeamPayload, rememberSnapshot, warmAlternateGroup],
   );
 
   const handlePeekGroupChange = useCallback(
     (nextGroup: string) => {
       setPeekGroup(nextGroup);
-      teamRevRef.current = undefined;
-      void refreshTeamUsage(nextGroup);
+      if (nextGroup && nextGroup !== TEAM_ALL_GROUPS_ID) {
+        const cached = teamSnapshotsRef.current.get(nextGroup);
+        if (cached) setTeamUsage(cached);
+      } else if (nextGroup === '') {
+        const own = teamUsageRef.current?.own_group;
+        if (own && teamSnapshotsRef.current.has(own)) {
+          setTeamUsage(teamSnapshotsRef.current.get(own)!);
+        }
+      }
+      void refreshTeamUsage(nextGroup, false);
     },
     [setPeekGroup, refreshTeamUsage],
   );
@@ -365,16 +547,21 @@ export function App() {
       void refreshTeamUsage();
       void getAutostart().then((st) => st && setAutostart(st));
       void getUpdateStatus().then((st) => st && setUpdateInfo(st));
+      lastAutoSyncRef.current = Date.now();
       void triggerSync(false).then((st) => {
-        if (st?.syncing || st?.queued) setSyncing(true);
+        if (st) {
+          setSyncing(Boolean(st.syncing || st.queued));
+          setUploading(Boolean(st.uploading));
+        }
       });
     }
   }, [loadFullTelemetry, refreshTeamUsage]);
 
-  // 5s polling for meta.json changes + sync status + minute clock tick
+  // 5s polling for meta.json changes + sync status + minute clock tick (paused while hidden)
   useEffect(() => {
     if (stopped) return;
     const timer = setInterval(async () => {
+      if (document.hidden) return;
       setNow(Date.now());
       const latestMeta = await fetchMeta();
       if (latestMeta) {
@@ -386,6 +573,7 @@ export function App() {
           lastRevisionRef.current = latestMeta.revision ?? null;
           const freshData = await fetchTelemetryData();
           if (freshData) {
+            normalizeSwarmWorkspaces(freshData);
             setData(freshData);
             const freshTurns = await fetchTurnsData(freshData.turns_revision);
             if (freshTurns) setTurnsStore(freshTurns);
@@ -394,21 +582,49 @@ export function App() {
       }
       if (isLocalLiveHost()) {
         const st = await getSyncStatus();
-        if (st) setSyncing(Boolean(st.syncing || st.queued));
+        if (st) {
+          setSyncing(Boolean(st.syncing || st.queued));
+          setUploading(Boolean(st.uploading));
+        }
       }
     }, 5000);
     return () => clearInterval(timer);
   }, [stopped, data]);
 
-  // Family team-usage polling
+  // Family team-usage polling (paused while hidden)
   useEffect(() => {
     if (!teamEnabled || stopped) return;
     const interval = overviewScope === 'family' ? 5000 : 15000;
     const timer = setInterval(() => {
-      void refreshTeamUsage();
+      if (!document.hidden) void refreshTeamUsage();
     }, interval);
     return () => clearInterval(timer);
   }, [teamEnabled, stopped, overviewScope, refreshTeamUsage]);
+
+  // P2.11: Visibility-based auto-sync cadence
+  useEffect(() => {
+    if (stopped) return;
+    const onVisibility = () => {
+      if (document.hidden) return;
+      setNow(Date.now());
+      void loadFullTelemetry();
+      if (teamEnabled) void refreshTeamUsage();
+      if (isLocalLiveHost()) {
+        const elapsed = Date.now() - lastAutoSyncRef.current;
+        if (elapsed >= VISIBILITY_AUTO_SYNC_THROTTLE_MS) {
+          lastAutoSyncRef.current = Date.now();
+          void triggerSync(false).then((st) => {
+            if (st) {
+              setSyncing(Boolean(st.syncing || st.queued));
+              setUploading(Boolean(st.uploading));
+            }
+          });
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [stopped, teamEnabled, loadFullTelemetry, refreshTeamUsage]);
 
   // Outside click to close overflow menu
   useEffect(() => {
@@ -429,12 +645,19 @@ export function App() {
   }, []);
 
   const handleManualSync = async () => {
-    if (stopped) return;
+    if (stopped || syncing || uploading) return;
     setSyncing(true);
     const st = await triggerSync(true);
     await loadFullTelemetry();
-    if (overviewScope === 'family') await refreshTeamUsage();
-    if (!st?.syncing && !st?.queued) setSyncing(false);
+    if (overviewScope === 'family' || teamEnabled) {
+      await refreshTeamUsage(undefined, true);
+    }
+    if (st) {
+      setUploading(Boolean(st.uploading));
+      if (!st.syncing && !st.queued) setSyncing(false);
+    } else {
+      setSyncing(false);
+    }
   };
 
   const handleSaveProfile = async (patch: { nickname: string; color: string }) => {
@@ -445,12 +668,14 @@ export function App() {
       const nextColors = { ...(prev.member_colors || {}) };
       if (nextColor) nextColors[prev.member] = nextColor;
       else delete nextColors[prev.member];
-      return {
+      const updated: TeamUsagePayload = {
         ...prev,
         nickname: saved.nickname || patch.nickname,
         color: nextColor,
         member_colors: nextColors,
       };
+      if (updated.group) rememberSnapshot(updated);
+      return updated;
     });
   };
 
@@ -461,11 +686,19 @@ export function App() {
     try {
       const updated = await postTeamUsage({ group: groupId });
       setPeekGroup('');
-      teamRevRef.current = undefined;
-      setTeamUsage((prev) => ({ ...prev, ...updated, own_group: groupId, is_peeking: false }));
+      teamRevMapRef.current.clear();
+      setTeamSnapshots(new Map());
+      const merged: TeamUsagePayload = {
+        ...(teamUsageRef.current || updated),
+        ...updated,
+        own_group: groupId,
+        is_peeking: false,
+      };
+      setTeamUsage(merged);
+      rememberSnapshot(merged);
       setTeamGroupStatus(`已切换到 ${groupName}`);
       setTimeout(() => {
-        void refreshTeamUsage('');
+        void refreshTeamUsage('', true);
         void loadFullTelemetry();
       }, 800);
     } catch {
@@ -498,6 +731,7 @@ export function App() {
       if (status === 202 || status === 200) {
         setStopped(true);
         setSyncing(false);
+        setUploading(false);
         setStopMessage('已请求停止。本轮同步结束后退出。');
       } else {
         setStopMessage('后台未接受停止请求，请重试。');
@@ -518,7 +752,6 @@ export function App() {
     [allCallRows],
   );
 
-  // Gracefully reset persisted workspace/model filter if it no longer exists in loaded data
   useEffect(() => {
     if (!allCallRows.length) return;
     setUsageFilters((prev) => {
@@ -560,20 +793,21 @@ export function App() {
 
   const freshnessText = useMemo(() => {
     if (stopped) return '已请求停止';
-    if (syncing) return '本地 · 同步中…';
-    let tStr = '';
+    if (uploading) return '上传数据中…';
+    if (syncing) return '同步中…';
     if (meta?.generated_at) {
       const d = new Date(meta.generated_at);
       if (!Number.isNaN(d.getTime())) {
-        tStr = ` · 更新于 ${new Intl.DateTimeFormat(undefined, {
+        const hhmm = new Intl.DateTimeFormat(undefined, {
           hour: '2-digit',
           minute: '2-digit',
           hour12: false,
-        }).format(d)}`;
+        }).format(d);
+        return `同步于 ${hhmm}`;
       }
     }
-    return `本地 · 只读${tStr}`;
-  }, [stopped, syncing, meta?.generated_at]);
+    return '等待同步';
+  }, [stopped, uploading, syncing, meta?.generated_at]);
 
   const ownColor = useMemo(() => {
     if (!teamUsage) return null;
@@ -592,62 +826,65 @@ export function App() {
     return turnsOfConvo(inspectedConvo, turnsStore, Boolean(data?.turns_revision));
   }, [inspectedConvo, turnsStore, data?.turns_revision]);
 
+  const pageSubtitle =
+    activeTab === 'rates'
+      ? `已按订阅实际消耗倍率折算 · 单位：${currency === 'GBP' ? '英镑' : '美元'} / 百万 Token`
+      : '';
+
   return (
     <div className="flex min-h-screen bg-[var(--surface-canvas)] text-[var(--text-primary)]">
-      {/* Collapsible Left Sidebar (Desktop) */}
+      {/* CPAMC-Style Collapsible Left Sidebar (Desktop) */}
       <aside
         aria-label="主导航"
-        className={`sticky top-0 hidden h-screen shrink-0 flex-col border-r border-[var(--card-border)] bg-[var(--surface-subdock)] transition-[width] duration-200 md:flex ${
-          sidebarExpanded ? 'w-56' : 'w-16'
+        className={`sticky top-0 z-30 hidden h-screen shrink-0 flex-col border-r border-[var(--card-border)] bg-[var(--surface-subdock)] transition-[width] duration-200 md:flex ${
+          sidebarExpanded ? 'w-[212px]' : 'w-[60px]'
         }`}
       >
-        {sidebarExpanded ? (
-          <div className="flex h-14 items-center justify-between border-b border-[var(--border-hairline)] px-3.5">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs dark:bg-sky-500">
-                <Activity className="h-4 w-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="truncate text-sm font-bold tracking-tight text-slate-900 dark:text-white">
-                  Antigravity
-                </div>
-                <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">用量与额度看板</div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              title="收起侧栏"
-              aria-label="收起侧栏"
-              className="cursor-pointer rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
+        {/* Floating Edge Toggle Handle */}
+        <div className="group/edge absolute top-1/2 -right-[18px] z-40 -translate-y-1/2">
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            aria-label={sidebarExpanded ? '收起侧栏' : '展开侧栏'}
+            className="flex h-12 w-[18px] cursor-pointer items-center justify-center rounded-r-lg border border-l-0 border-[var(--card-border)] bg-[var(--surface-subdock)] text-slate-400 shadow-xs transition-colors hover:bg-[var(--surface-card)] hover:text-slate-700 dark:text-slate-500 dark:hover:text-slate-200"
+          >
+            <ChevronRight
+              className={`h-3.5 w-3.5 transition-transform duration-200 ${sidebarExpanded ? 'rotate-180' : ''}`}
+            />
+          </button>
+          <div className="pointer-events-none invisible absolute top-1/2 left-full ml-2 flex -translate-y-1/2 items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--card-border)] bg-[var(--surface-overlay)] px-2 py-1 text-[11px] font-medium text-slate-700 opacity-0 shadow-md transition-opacity group-hover/edge:visible group-hover/edge:opacity-100 dark:text-slate-200">
+            <span>{sidebarExpanded ? '收起' : '展开'}</span>
+            <kbd className="rounded border border-slate-200 bg-slate-100 px-1 py-0.5 font-mono text-[10px] text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
+              Ctrl+B
+            </kbd>
           </div>
-        ) : (
-          <div className="flex flex-col items-center gap-2 border-b border-[var(--border-hairline)] px-2 py-3">
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              title="展开侧栏"
-              aria-label="展开侧栏"
-              className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs transition-opacity hover:opacity-90 dark:bg-sky-500"
-            >
-              <Activity className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              title="展开侧栏"
-              aria-label="展开侧栏"
-              className="flex h-7 w-10 cursor-pointer items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--surface-card)] text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
-          </div>
-        )}
+        </div>
 
-        <nav className="flex-1 space-y-1 p-2.5" role="tablist">
+        {/* Brand Header */}
+        <div
+          className={`flex h-14 items-center border-b border-[var(--border-hairline)] ${
+            sidebarExpanded ? 'gap-2.5 px-3.5' : 'justify-center px-2'
+          }`}
+        >
+          <img
+            src="./antigravity-logo.png"
+            width={28}
+            height={28}
+            alt="Antigravity"
+            className="h-7 w-7 shrink-0 rounded-lg object-contain"
+          />
+          {sidebarExpanded && (
+            <div className="min-w-0">
+              <div className="truncate text-sm font-bold tracking-tight text-slate-900 dark:text-white">
+                Antigravity
+              </div>
+              <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">用量看板</div>
+            </div>
+          )}
+        </div>
+
+        {/* Nav Links */}
+        <nav className="flex-1 space-y-1 p-2" role="tablist">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -660,32 +897,21 @@ export function App() {
                 aria-selected={active}
                 title={sidebarExpanded ? undefined : item.label}
                 onClick={() => switchTab(item.id)}
-                className={`flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
+                className={`flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm transition-colors ${
                   active
-                    ? 'bg-blue-600 text-white shadow-xs dark:bg-sky-500/20 dark:text-sky-300'
-                    : 'text-slate-600 hover:bg-slate-200/60 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
+                    ? 'bg-slate-200/85 font-semibold text-slate-900 dark:bg-slate-800 dark:text-white'
+                    : 'font-medium text-slate-600 hover:bg-slate-200/50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100'
                 } ${sidebarExpanded ? '' : 'justify-center px-0'}`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
                 {sidebarExpanded && <span className="truncate">{item.label}</span>}
-                {sidebarExpanded && item.badge && (
-                  <span
-                    className={`ml-auto rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                      active
-                        ? 'bg-white/20 text-white dark:bg-sky-400/20 dark:text-sky-200'
-                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
               </button>
             );
           })}
         </nav>
 
-        <div className="space-y-2 border-t border-[var(--border-hairline)] p-2.5">
-          {/* Currency Toggle */}
+        {/* Bottom Controls: Currency + Theme */}
+        <div className="space-y-2 border-t border-[var(--border-hairline)] p-2">
           {sidebarExpanded ? (
             <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] p-0.5">
               {(['USD', 'GBP'] as const).map((c) => (
@@ -695,7 +921,7 @@ export function App() {
                   onClick={() => applyCurrency(c)}
                   className={`cursor-pointer rounded-md py-1 text-xs font-semibold transition-colors ${
                     currency === c
-                      ? 'bg-blue-600 text-white dark:bg-sky-500'
+                      ? 'bg-slate-900 text-white dark:bg-slate-700 dark:text-white'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                   }`}
                 >
@@ -714,7 +940,6 @@ export function App() {
             </button>
           )}
 
-          {/* Theme Toggle */}
           {sidebarExpanded ? (
             <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] p-0.5">
               <button
@@ -722,7 +947,7 @@ export function App() {
                 onClick={() => applyTheme('dark')}
                 className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded-md py-1 text-xs font-semibold ${
                   theme === 'dark'
-                    ? 'bg-blue-600 text-white dark:bg-sky-500 dark:text-white'
+                    ? 'bg-slate-900 text-white dark:bg-slate-700 dark:text-white'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                 }`}
               >
@@ -734,7 +959,7 @@ export function App() {
                 onClick={() => applyTheme('light')}
                 className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded-md py-1 text-xs font-semibold ${
                   theme === 'light'
-                    ? 'bg-blue-600 text-white'
+                    ? 'bg-slate-900 text-white'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                 }`}
               >
@@ -765,50 +990,54 @@ export function App() {
             </div>
           )}
 
-          {/* Header Bar */}
+          {/* Simplified Header Bar (P1.6) */}
           <header className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--card-border)] pb-3.5">
-            <div>
+            <div className="flex flex-wrap items-baseline gap-2.5">
               <h1 className="text-lg font-bold tracking-tight text-slate-900 sm:text-xl dark:text-white">
-                {NAV_ITEMS.find((n) => n.id === activeTab)?.label || '用量与额度看板'}
+                {activePageTitle}
               </h1>
+              {pageSubtitle && (
+                <span className="text-xs text-slate-500 dark:text-slate-400">{pageSubtitle}</span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    stopped ? 'bg-rose-500' : syncing ? 'animate-pulse bg-amber-500' : 'bg-emerald-500'
-                  }`}
-                />
-                {freshnessText}
-              </span>
-
+              {/* Clickable Freshness Status & Sync Trigger */}
               <button
                 type="button"
-                disabled={syncing || stopped}
+                disabled={syncing || uploading || stopped}
                 onClick={handleManualSync}
-                title="立即同步数据"
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                title="点击立即同步数据"
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] px-2.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:cursor-default disabled:opacity-75 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">同步</span>
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    stopped
+                      ? 'bg-rose-500'
+                      : syncing || uploading
+                        ? 'animate-pulse bg-amber-500'
+                        : 'bg-emerald-500'
+                  }`}
+                />
+                <span>{freshnessText}</span>
               </button>
 
+              {/* Swatch-less Colored Nickname Button */}
               {teamUsage && (
                 <button
                   type="button"
                   onClick={() => setProfileModalOpen(true)}
-                  className="inline-flex max-w-[180px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] px-2.5 py-1 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                  title={`当前用户：${teamUsage.nickname}`}
+                  aria-label={`当前用户：${teamUsage.nickname}`}
+                  className="inline-flex h-8 max-w-[180px] cursor-pointer items-center rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] px-2.5 text-xs font-semibold transition-colors hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
-                  <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-xs border border-black/20"
-                    style={{ backgroundColor: ownColor || '#3b82f6' }}
-                  />
-                  <span className="truncate">{teamUsage.nickname}</span>
+                  <span className="truncate" style={{ color: ownColor ?? undefined }}>
+                    {teamUsage.nickname}
+                  </span>
                 </button>
               )}
 
-              {/* Overflow ... Menu */}
+              {/* Settings Gear Overflow Menu Trigger */}
               <div ref={overflowRef} className="relative">
                 <button
                   type="button"
@@ -823,9 +1052,9 @@ export function App() {
                       void getUpdateStatus().then((st) => st && setUpdateInfo(st));
                     }
                   }}
-                  className="inline-flex cursor-pointer items-center justify-center rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] p-1.5 text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800"
+                  className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--card-border)] bg-[var(--surface-card)] text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
                 >
-                  <MoreHorizontal className="h-4 w-4" />
+                  <Settings className="h-4 w-4" />
                 </button>
 
                 {overflowOpen && (
@@ -838,7 +1067,8 @@ export function App() {
                         </div>
                         <div role="radiogroup" aria-label="选择我的上报归属组" className="space-y-1">
                           {teamUsage.groups.map((g) => {
-                            const active = (teamUsage.own_group || teamUsage.group || teamUsage.groups![0].id) === g.id;
+                            const active =
+                              (teamUsage.own_group || teamUsage.group || teamUsage.groups![0].id) === g.id;
                             return (
                               <button
                                 key={g.id}
@@ -945,6 +1175,7 @@ export function App() {
                 turnsLoading={turnsLoading}
                 turnsError={turnsError}
                 teamUsage={teamUsage}
+                teamSnapshots={teamSnapshots}
                 teamEnabled={teamEnabled}
                 scope={overviewScope}
                 onScopeChange={(next) => {
@@ -956,10 +1187,7 @@ export function App() {
                 dark={theme === 'dark'}
                 currency={currency}
                 gbpRate={gbpRate}
-                stopped={stopped}
-                syncing={syncing}
                 now={now}
-                onRefresh={handleManualSync}
                 onOpenProfile={teamUsage ? () => setProfileModalOpen(true) : undefined}
               />
             )}
@@ -968,6 +1196,8 @@ export function App() {
               <UsageTab
                 data={data}
                 filters={usageFilters}
+                subTab={usageSubTab}
+                onSubTabChange={handleUsageSubTabChange}
                 workspaceOptions={workspaceOptions}
                 modelOptions={modelOptions}
                 filteredRows={filteredCallRows}
@@ -980,32 +1210,12 @@ export function App() {
                 onFilterReset={() => setUsageFilters(DEFAULT_USAGE_FILTERS)}
                 onExportCsv={() => exportCallsToCsv(filteredCallRows)}
                 onInspectSession={(c) => setInspectedConvo(c)}
-              />
-            )}
-
-            {activeTab === 'calls' && (
-              <CallsTab
-                filters={usageFilters}
-                workspaceOptions={workspaceOptions}
-                modelOptions={modelOptions}
-                rows={filteredCallRows}
-                windowLabelText={usageWindowText}
-                unavailable={usageUnavailable}
-                currency={currency}
-                gbpRate={gbpRate}
-                onFilterChange={(patch) => setUsageFilters((prev) => ({ ...prev, ...patch }))}
-                onFilterReset={() => setUsageFilters(DEFAULT_USAGE_FILTERS)}
-                onExportCsv={() => exportCallsToCsv(filteredCallRows)}
-                onSessionClick={handleInspectById}
+                onInspectById={handleInspectById}
               />
             )}
 
             {activeTab === 'rates' && (
-              <RatesTab
-                pricingModels={data?.pricing_models}
-                currency={currency}
-                gbpRate={gbpRate}
-              />
+              <RatesTab pricingModels={data?.pricing_models} currency={currency} gbpRate={gbpRate} />
             )}
 
             {activeTab === 'settings' && (
@@ -1013,9 +1223,10 @@ export function App() {
                 onSettingsSaved={(res) => {
                   if (res.settings.telemetry.team_enabled) {
                     setTeamEnabled(true);
-                    teamRevRef.current = undefined;
+                    teamRevMapRef.current.clear();
+                    setTeamSnapshots(new Map());
                     setTimeout(() => {
-                      void refreshTeamUsage();
+                      void refreshTeamUsage(undefined, true);
                     }, 300);
                   }
                   void loadFullTelemetry();
@@ -1026,10 +1237,10 @@ export function App() {
         </div>
       </div>
 
-      {/* Mobile Bottom Navigation */}
+      {/* Mobile Bottom Navigation (4 items) */}
       <nav
         aria-label="移动端导航"
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-[var(--card-border)] bg-[var(--surface-card)] md:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-[var(--card-border)] bg-[var(--surface-card)] md:hidden"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;

@@ -141,10 +141,12 @@ export async function getSyncStatus(): Promise<SyncState | null> {
 export async function getTeamUsage(
   revision?: string,
   group?: string,
+  force = false,
 ): Promise<{ status: number; data: TeamUsagePayload | null }> {
   const params = new URLSearchParams();
   if (group) params.set('group', group);
   if (revision) params.set('revision', revision);
+  if (force) params.set('force', '1');
   const query = params.toString() ? `?${params.toString()}` : '';
   const res = await fetch(`/__dashboard/team-usage${query}`, {
     method: 'GET',

@@ -21,6 +21,8 @@ import { formatLocalDate, formatShortStamp, normalizeHexColor, TEAM_COLOR_PRESET
 export const OVERVIEW_HOUR_MS = 3_600_000;
 export const USAGE_WEEK_MS = 7 * 86_400_000;
 export const USAGE_CYCLE_SLACK_MS = 10_000;
+export const TEAM_ALL_GROUPS_ID = '__all__';
+export const SWARM_WORKTREE_RE = /^swarm-.+-[0-9a-f]{8}$/i;
 
 export interface CycleTrackBound {
   start: number;
@@ -35,6 +37,99 @@ export interface TimeWindow {
   end: number | null;
   confirmed?: boolean;
   tracks?: Record<string, CycleTrackBound>;
+  groupTracks?: Map<string, Record<string, CycleTrackBound>>;
+}
+
+export function resolveConvoWorkspaces(convos: readonly TelemetryConversation[]): Map<string, string> {
+  const byId = new Map<string, TelemetryConversation>();
+  for (const convo of convos) {
+    if (convo?.convo_id) byId.set(convo.convo_id, convo);
+  }
+  const direct = new Map<string, string>();
+  const byWorktree = new Map<string, string>();
+  for (const convo of convos) {
+    const own = convo.workspace_name || convo.workspace || '';
+    if (!SWARM_WORKTREE_RE.test(own)) {
+      direct.set(convo.convo_id, own);
+      continue;
+    }
+    const seen = new Set<string>([convo.convo_id]);
+    let cur: TelemetryConversation | undefined = convo;
+    while (cur) {
+      const pid = cur.parent_convo_id || cur.parent_id;
+      if (!pid || seen.has(pid)) break;
+      seen.add(pid);
+      const parent = byId.get(pid);
+      if (!parent) break;
+      const pws = parent.workspace_name || parent.workspace || '';
+      if (pws && !SWARM_WORKTREE_RE.test(pws)) {
+        direct.set(convo.convo_id, pws);
+        if (!byWorktree.has(own)) byWorktree.set(own, pws);
+        break;
+      }
+      cur = parent;
+    }
+  }
+  const resolved = new Map<string, string>();
+  for (const convo of convos) {
+    const own = convo.workspace_name || convo.workspace || '';
+    resolved.set(convo.convo_id, direct.get(convo.convo_id) || byWorktree.get(own) || own);
+  }
+  return resolved;
+}
+
+export function normalizeSwarmWorkspaces(data: TelemetryData | null | undefined): void {
+  const convos = data?.conversations;
+  if (!Array.isArray(convos) || !convos.length) return;
+  const byId = new Map<string, TelemetryConversation>();
+  for (const convo of convos) {
+    if (convo?.convo_id) byId.set(convo.convo_id, convo);
+  }
+  const direct = new Map<string, string>();
+  const byWorktree = new Map<string, string>();
+  for (const convo of convos) {
+    const own = convo.workspace_name || convo.workspace || '';
+    if (!SWARM_WORKTREE_RE.test(own)) continue;
+    const seen = new Set<string>([convo.convo_id]);
+    let cur: TelemetryConversation | undefined = convo;
+    while (cur) {
+      const pid = cur.parent_convo_id || cur.parent_id;
+      if (!pid || seen.has(pid)) break;
+      seen.add(pid);
+      const parent = byId.get(pid);
+      if (!parent) break;
+      const pws = parent.workspace_name || parent.workspace || '';
+      if (pws && !SWARM_WORKTREE_RE.test(pws)) {
+        direct.set(convo.convo_id, pws);
+        if (!byWorktree.has(own)) byWorktree.set(own, pws);
+        break;
+      }
+      cur = parent;
+    }
+  }
+  if (!direct.size && !byWorktree.size) return;
+  for (const convo of convos) {
+    const own = convo.workspace_name || convo.workspace || '';
+    const mapped = direct.get(convo.convo_id) || byWorktree.get(own);
+    if (mapped) {
+      convo.workspace = mapped;
+      convo.workspace_name = mapped;
+    }
+  }
+  if (Array.isArray(data?.workspaces)) {
+    const merged = new Map<string, { workspace: string; conversation_count: number }>();
+    for (const item of data.workspaces) {
+      if (!item || typeof item !== 'object') continue;
+      const name = byWorktree.get(item.workspace) || item.workspace;
+      const existing = merged.get(name);
+      if (!existing) {
+        merged.set(name, { ...item, workspace: name });
+      } else {
+        existing.conversation_count = (existing.conversation_count || 0) + (item.conversation_count || 0);
+      }
+    }
+    data.workspaces = [...merged.values()];
+  }
 }
 
 export function parseTs(value: string | number | undefined | null): number | null {
@@ -220,14 +315,15 @@ export function usageWindowBounds(
   data: TelemetryData | null,
   custom?: { start: string; end: string } | null,
 ): TimeWindow {
-  if (range === '24h') return { start: now - 86_400_000, end: now };
-  if (range === 'today') {
-    const midnight = new Date(now);
-    midnight.setHours(0, 0, 0, 0);
-    return { start: midnight.getTime(), end: now };
+  if (range === 'all') return { start: null, end: null };
+  if (range === '24h' || range === 'last24Hours') return { start: now - 86_400_000, end: now };
+  if (range === '7d') {
+    const today = new Date(now);
+    today.setHours(0, 0, 0, 0);
+    const d = new Date(today);
+    d.setDate(d.getDate() - 6);
+    return { start: d.getTime(), end: now };
   }
-  if (range === 'cycle') return cycleBounds(now, data);
-  if (range === '7d') return { start: now - 7 * 86_400_000, end: now };
   if (range === 'custom') {
     const start = custom?.start ? new Date(`${custom.start}T00:00:00`).getTime() : null;
     let end: number | null = null;
@@ -238,7 +334,7 @@ export function usageWindowBounds(
     }
     return { start: Number.isFinite(start) ? start : null, end: Number.isFinite(end) ? end : null };
   }
-  return { start: null, end: null };
+  return overviewWindowBounds(range as OverviewRangePreset, now, data, custom);
 }
 
 export function overviewWindowBounds(
@@ -400,11 +496,12 @@ export function aggregatePersonalOverview(
   const models = new Map<string, InternalGroup>();
   const workspaces = new Map<string, InternalGroup>();
   const byTime = new Map<number, Omit<OverviewBucket, 'date'>>();
+  const resolvedWorkspaces = resolveConvoWorkspaces(convos);
   let skipped = 0;
 
   for (const convo of convos) {
-    const workspace = convo.workspace_name || convo.workspace || '';
-    const workspaceKey = convo.workspace || workspace;
+    const workspace = resolvedWorkspaces.get(convo.convo_id) || convo.workspace_name || convo.workspace || '';
+    const workspaceKey = workspace;
     for (const turn of turnsOfConvo(convo, turnsStore, hasRev)) {
       if (!turnInWindow(turn, win, data)) continue;
       const ts = parseTs(turn.timestamp);
@@ -543,6 +640,75 @@ export function effectiveTeamMemberColors(teamUsage: TeamUsagePayload | null): M
   );
 }
 
+export function snapshotCycleTracks(
+  snapshot: TeamUsagePayload | null | undefined,
+  now: number,
+): Record<string, CycleTrackBound> {
+  const fallback: CycleTrackBound = { start: 0, end: 0, reset: 0, confirmed: false };
+  const tracks: Record<string, CycleTrackBound> = { gemini: fallback, claude_gpt: fallback };
+  const buckets = snapshot?.account_quota?.buckets;
+  if (buckets && typeof buckets === 'object') {
+    for (const [providerId, bucketKey] of [
+      ['gemini', 'gemini_weekly'],
+      ['claude_gpt', 'claude_weekly'],
+    ] as const) {
+      const reading = buckets[bucketKey];
+      if (!reading || (reading.remaining_fraction ?? 0) >= 1) continue;
+      const end = parseTs(reading.reset_time);
+      const start = end !== null ? end - USAGE_WEEK_MS : null;
+      if (start !== null && end !== null && end > now && start <= now && start < end) {
+        tracks[providerId] = { start, end: now, reset: end, confirmed: true, source: 'shared' };
+      }
+    }
+  }
+  return tracks;
+}
+
+export function familyCycleBounds(
+  now: number,
+  options: {
+    isAllGroups: boolean;
+    activeGroup: string;
+    teamUsage: TeamUsagePayload | null;
+    teamSnapshots: ReadonlyMap<string, TeamUsagePayload>;
+  },
+): TimeWindow {
+  const { isAllGroups, activeGroup, teamUsage, teamSnapshots } = options;
+  if (isAllGroups) {
+    const fallback: CycleTrackBound = { start: 0, end: 0, reset: 0, confirmed: false };
+    const union: Record<string, CycleTrackBound> = { gemini: fallback, claude_gpt: fallback };
+    const groupTracks = new Map<string, Record<string, CycleTrackBound>>();
+    const groups = teamUsage?.groups ?? [];
+    for (const g of groups) {
+      const snap =
+        teamSnapshots.get(g.id) ||
+        (teamUsage?.group === g.id && Array.isArray(teamUsage.rows) ? teamUsage : null);
+      if (!snap) continue;
+      const tracks = snapshotCycleTracks(snap, now);
+      groupTracks.set(g.id, tracks);
+      for (const providerId of ['gemini', 'claude_gpt'] as const) {
+        const t = tracks[providerId];
+        if (!t.confirmed) continue;
+        const cur = union[providerId];
+        if (!cur.confirmed) {
+          union[providerId] = { ...t };
+        } else {
+          union[providerId] = {
+            ...cur,
+            start: Math.min(cur.start, t.start),
+            reset: Math.max(cur.reset, t.reset),
+          };
+        }
+      }
+    }
+    return { start: null, end: null, confirmed: false, tracks: union, groupTracks };
+  }
+  const activeSnap =
+    (activeGroup ? teamSnapshots.get(activeGroup) : null) ||
+    (teamUsage && (!activeGroup || teamUsage.group === activeGroup) ? teamUsage : null);
+  return { start: null, end: null, confirmed: false, tracks: snapshotCycleTracks(activeSnap, now) };
+}
+
 export function aggregateFamilyOverview(
   teamUsage: TeamUsagePayload | null,
   teamEnabled: boolean,
@@ -552,6 +718,11 @@ export function aggregateFamilyOverview(
   grain: OverviewGrain,
   now: number,
   win: TimeWindow,
+  options?: {
+    isAllGroups?: boolean;
+    activeGroup?: string;
+    teamSnapshots?: ReadonlyMap<string, TeamUsagePayload>;
+  },
 ): { buckets: OverviewBucket[]; models: DistributionRow[]; groups: DistributionRow[]; status: string } {
   const emptyResult = {
     buckets: [] as OverviewBucket[],
@@ -560,22 +731,249 @@ export function aggregateFamilyOverview(
     status: teamEnabled ? '等待首次同步' : '家庭组用量需要通过本地后台启动看板。',
   };
   if (!teamUsage) return emptyResult;
-  const groupName =
-    teamUsage.group && Array.isArray(teamUsage.groups)
-      ? teamUsage.groups.find((g) => g.id === teamUsage.group)?.name || ''
-      : '';
-  let status = groupName ? `${groupName} · ${teamUsage.status || '已连接'}` : teamUsage.status || '已连接';
-  if (teamUsage.lastSync) {
-    status += ` · 上次同步 ${formatShortStamp(teamUsage.lastSync * 1000)}`;
+  const teamGroups = teamUsage.groups ?? [];
+  const isAllGroups = Boolean(options?.isAllGroups && teamGroups.length > 1);
+  const activeGroup = options?.activeGroup ?? teamUsage.group ?? '';
+  const snapshotsMap = options?.teamSnapshots;
+
+  const emptyBucket: Omit<OverviewBucket, 'date'> = {
+    total_tokens: 0,
+    input_tokens: 0,
+    cache_read_tokens: 0,
+    output_tokens: 0,
+    cost_usd: 0,
+    actual_cost_usd: 0,
+    has_breakdown: false,
+    groups: new Map(),
+    groupCosts: new Map(),
+  };
+
+  if (isAllGroups) {
+    const entries: { group: { id: string; name: string }; snapshot: TeamUsagePayload }[] = [];
+    for (const group of teamGroups) {
+      const snap =
+        snapshotsMap?.get(group.id) ||
+        (teamUsage.group === group.id && (Array.isArray(teamUsage.rows) || Array.isArray(teamUsage.hourly))
+          ? teamUsage
+          : null);
+      if (snap) entries.push({ group, snapshot: snap });
+    }
+    if (!entries.length) {
+      return { ...emptyResult, status: '正在读取全部家庭组数据…' };
+    }
+    const loadedNames = entries.map((e) => e.group.name).join(' + ');
+    const latestSync = Math.max(0, ...entries.map((e) => Number(e.snapshot.lastSync) || 0));
+    let status =
+      entries.length < teamGroups.length
+        ? `正在读取全部家庭组，已载入 ${loadedNames}`
+        : `全部（${loadedNames}）`;
+    if (latestSync > 0) {
+      status += ` · 上次同步 ${formatShortStamp(latestSync * 1000)}`;
+    }
+    if (start > end) return { ...emptyResult, status };
+
+    const currentHour = bucketStart(now, 'hour');
+    const oldest = currentHour - (30 * 24 - 1) * OVERVIEW_HOUR_MS;
+    const firstHour = Math.max(oldest, bucketStart(start, 'hour'));
+    const pricing = data?.pricing_models || {};
+    const byTime = new Map<number, Omit<OverviewBucket, 'date'>>();
+    const models = new Map<string, InternalGroup>();
+    const members = new Map<string, InternalGroup>();
+
+    const allNames = new Map<string, string>();
+    const allColors = new Map<string, string>();
+    const memberGroupNames = new Map<string, string>();
+    for (const { group, snapshot: snap } of entries) {
+      const snapColors = effectiveTeamMemberColors(snap);
+      for (const [memberId, name] of snap.members ?? []) {
+        if (!allNames.has(memberId)) {
+          allNames.set(memberId, name);
+          memberGroupNames.set(memberId, group.name);
+        }
+        if (!allColors.has(memberId) && snapColors.has(memberId)) {
+          allColors.set(memberId, snapColors.get(memberId)!);
+        }
+      }
+    }
+    const nicknames = new Map<string, number>();
+    for (const name of allNames.values()) nicknames.set(name, (nicknames.get(name) ?? 0) + 1);
+
+    const zeroTimes = new Set<number>();
+    const seenMembers = new Set<string>();
+    for (const { group, snapshot: snap } of entries) {
+      const groupMemberIds = new Set<string>();
+      for (const [memberId] of snap.members ?? []) {
+        if (!seenMembers.has(memberId)) {
+          seenMembers.add(memberId);
+          groupMemberIds.add(memberId);
+        }
+      }
+      const rows = snap.hourly ?? snap.rows ?? [];
+      const groupTrackSource = win.groupTracks?.get(group.id) ?? win.tracks ?? null;
+      const tracks = new Map<
+        string,
+        {
+          firstHour: number;
+          cycleStart: number;
+          reports: Map<string, { distance: number; models: NonNullable<TeamUsagePayload['cycle_splits']>[number][3] }>;
+        }
+      >();
+      if (groupTrackSource) {
+        for (const [id, track] of Object.entries(groupTrackSource)) {
+          if (track.confirmed) {
+            tracks.set(id, {
+              firstHour: bucketStart(track.start, 'hour'),
+              cycleStart: Math.round(track.start / 1000),
+              reports: new Map(),
+            });
+          }
+        }
+      }
+      for (const [memberId, trackId, cycleStart, splitModels] of snap.cycle_splits ?? []) {
+        const track = tracks.get(trackId);
+        if (!track || track.firstHour < firstHour || track.firstHour > end || !groupMemberIds.has(memberId)) continue;
+        const distance = Math.abs(cycleStart - track.cycleStart);
+        if (distance <= 2 && distance < (track.reports.get(memberId)?.distance ?? Infinity)) {
+          track.reports.set(memberId, { distance, models: splitModels });
+        }
+      }
+
+      const emitRow = (row: NonNullable<TeamUsagePayload['rows']>[number]) => {
+        const [memberId, seconds, modelId, tokens, calls, input, cached, output, microUsd] = row;
+        const hour = seconds * 1000;
+        const cost =
+          microUsd == null
+            ? rateCostOf(modelId, pricing, hour, input ?? null, cached ?? null, output ?? null)
+            : microUsd / 1_000_000;
+        const actualCost = cost == null ? null : cost * quotaMultiplierOf(modelId, pricing);
+        let member = members.get(memberId);
+        if (!member) {
+          const name = allNames.get(memberId) || memberId;
+          const label =
+            (nicknames.get(name) ?? 0) > 1
+              ? `${name} (${memberGroupNames.get(memberId) || memberId.slice(0, 8)})`
+              : name;
+          member = {
+            key: memberId,
+            label,
+            color: allColors.get(memberId) ?? null,
+            tokens: 0,
+            calls: null,
+            cost_usd: null,
+            actual_cost_usd: null,
+            pairs: new Map(),
+          };
+          members.set(memberId, member);
+        }
+        const { key: modelKey, label } = overviewModelOf({ model_id: modelId }, pricing);
+        let model = models.get(modelKey);
+        if (!model) {
+          model = { key: modelKey, label, tokens: 0, calls: null, cost_usd: null, actual_cost_usd: null, pairs: new Map() };
+          models.set(modelKey, model);
+        }
+        let pair = model.pairs.get(memberId);
+        if (!pair) {
+          pair = { tokens: 0, calls: null, cost_usd: null, actual_cost_usd: null };
+          model.pairs.set(memberId, pair);
+          member.pairs.set(modelKey, pair);
+        }
+        for (const target of [member, model, pair]) {
+          target.tokens += tokens;
+          if (calls != null) target.calls = (target.calls ?? 0) + calls;
+          addCost(target, cost, 'cost_usd');
+          addCost(target, actualCost, 'actual_cost_usd');
+        }
+
+        const time = bucketStart(hour, grain);
+        let bucket = byTime.get(time);
+        if (!bucket) {
+          bucket = {
+            ...emptyBucket,
+            cost_usd: null,
+            actual_cost_usd: null,
+            groups: new Map(),
+            groupCosts: new Map(),
+          };
+          byTime.set(time, bucket);
+        }
+        bucket.total_tokens = (bucket.total_tokens ?? 0) + tokens;
+        bucket.groups.set(memberId, (bucket.groups.get(memberId) ?? 0) + tokens);
+        addCost(bucket, cost, 'cost_usd');
+        addCost(bucket, actualCost, 'actual_cost_usd');
+        if (actualCost !== null) {
+          bucket.groupCosts.set(memberId, (bucket.groupCosts.get(memberId) ?? 0) + actualCost);
+        }
+        if (input != null && cached != null && output != null) {
+          bucket.has_breakdown = true;
+          bucket.input_tokens += input;
+          bucket.cache_read_tokens += cached;
+          bucket.output_tokens += output;
+        }
+      };
+
+      for (const row of rows) {
+        const [memberId, seconds, modelId] = row;
+        const hour = seconds * 1000;
+        if (hour < firstHour || hour > end || !groupMemberIds.has(memberId)) continue;
+        if (win.tracks) {
+          const trackId =
+            quotaTrackOf({ model_id: modelId }, data) ||
+            (/claude|gpt|3p/i.test(modelId) ? 'claude_gpt' : 'gemini');
+          const track = tracks.get(trackId);
+          if (!track || hour < track.firstHour || (hour === track.firstHour && track.reports.has(memberId))) continue;
+        }
+        emitRow(row);
+      }
+      for (const { firstHour: hour, reports } of tracks.values()) {
+        for (const [memberId, { models: splitModels }] of reports) {
+          const time = bucketStart(hour, grain);
+          if (!splitModels.length) zeroTimes.add(time);
+          for (const m of splitModels) {
+            emitRow([memberId, hour / 1000, ...m]);
+          }
+        }
+      }
+    }
+    for (const time of zeroTimes) {
+      if (!byTime.has(time)) byTime.set(time, { ...emptyBucket, groups: new Map(), groupCosts: new Map() });
+    }
+    return {
+      status,
+      buckets: buildOverviewBuckets(byTime, grain, firstHour, end, emptyBucket),
+      models: toDistributionRows(models, members),
+      groups: toDistributionRows(members, models),
+    };
   }
-  const rows = teamUsage.hourly ?? teamUsage.rows ?? [];
+
+  const activeSnap =
+    (activeGroup ? snapshotsMap?.get(activeGroup) : null) ||
+    (teamUsage.group === activeGroup || !activeGroup ? teamUsage : null);
+  if (activeGroup && (!activeSnap || activeSnap.group !== activeGroup)) {
+    const targetName = teamGroups.find((item) => item.id === activeGroup)?.name || '';
+    return {
+      ...emptyResult,
+      status: targetName ? `${targetName} · 正在读取…` : '正在读取家庭组数据…',
+    };
+  }
+  const effectiveUsage = activeSnap || teamUsage;
+  const groupName =
+    effectiveUsage.group && Array.isArray(teamGroups)
+      ? teamGroups.find((g) => g.id === effectiveUsage.group)?.name || ''
+      : '';
+  let status = groupName
+    ? `${groupName} · ${effectiveUsage.status || '已连接'}`
+    : effectiveUsage.status || '已连接';
+  if (effectiveUsage.lastSync) {
+    status += ` · 上次同步 ${formatShortStamp(effectiveUsage.lastSync * 1000)}`;
+  }
+  const rows = effectiveUsage.hourly ?? effectiveUsage.rows ?? [];
   if (start > end) return { ...emptyResult, status };
 
   const currentHour = bucketStart(now, 'hour');
   const oldest = currentHour - (30 * 24 - 1) * OVERVIEW_HOUR_MS;
   const firstHour = Math.max(oldest, bucketStart(start, 'hour'));
-  const names = new Map(teamUsage.members || []);
-  const colors = effectiveTeamMemberColors(teamUsage);
+  const names = new Map(effectiveUsage.members || []);
+  const colors = effectiveTeamMemberColors(effectiveUsage);
   const nicknames = new Map<string, number>();
   for (const name of names.values()) nicknames.set(name, (nicknames.get(name) ?? 0) + 1);
 
@@ -600,7 +998,7 @@ export function aggregateFamilyOverview(
     }
   }
 
-  for (const [memberId, trackId, cycleStart, splitModels] of teamUsage.cycle_splits ?? []) {
+  for (const [memberId, trackId, cycleStart, splitModels] of effectiveUsage.cycle_splits ?? []) {
     const track = tracks.get(trackId);
     if (!track || track.firstHour < firstHour || track.firstHour > end || !names.has(memberId)) continue;
     const distance = Math.abs(cycleStart - track.cycleStart);
@@ -708,17 +1106,6 @@ export function aggregateFamilyOverview(
     }
   }
 
-  const emptyBucket: Omit<OverviewBucket, 'date'> = {
-    total_tokens: 0,
-    input_tokens: 0,
-    cache_read_tokens: 0,
-    output_tokens: 0,
-    cost_usd: 0,
-    actual_cost_usd: 0,
-    has_breakdown: false,
-    groups: new Map(),
-    groupCosts: new Map(),
-  };
   for (const time of zeroTimes) {
     if (!byTime.has(time)) byTime.set(time, { ...emptyBucket, groups: new Map(), groupCosts: new Map() });
   }
@@ -749,12 +1136,14 @@ export function collectAllCallRows(data: TelemetryData | null, turnsStore: Turns
   if (!data?.conversations) return [];
   const pricing = data.pricing_models || {};
   const hasRev = Boolean(data.turns_revision);
+  const resolvedWorkspaces = resolveConvoWorkspaces(data.conversations);
   const rows: CallRow[] = [];
   let idx = 0;
 
   for (const convo of data.conversations) {
     const sub = isSubagent(convo);
-    const workspace = convo.workspace_name || convo.workspace || '未知工作区';
+    const workspace =
+      resolvedWorkspaces.get(convo.convo_id) || convo.workspace_name || convo.workspace || '未知工作区';
     for (const turn of turnsOfConvo(convo, turnsStore, hasRev)) {
       const cached = cleanNum(turn.cached_tokens);
       const total = cleanNum(turn.total_input_tokens);
@@ -765,6 +1154,9 @@ export function collectAllCallRows(data: TelemetryData | null, turnsStore: Turns
       const input =
         total ?? (uncached === null && cached === null ? null : (uncached ?? 0) + (cached ?? 0));
       const cost = rateCostOf(turn.model_id, pricing, turn.timestamp, uncached, cached, output);
+      const multiplier = quotaMultiplierOf(turn.model_id, pricing);
+      const thinking = cleanNum(turn.thinking_tokens) ?? 0;
+      const answer = output != null ? Math.max(0, output - thinking) : null;
       const model = modelNameOf(turn, pricing);
       const { modelName, effort } = splitModelEffortLabel(model);
       rows.push({
@@ -785,10 +1177,12 @@ export function collectAllCallRows(data: TelemetryData | null, turnsStore: Turns
         uncached,
         cached,
         output,
-        thinking: cleanNum(turn.thinking_tokens) ?? 0,
+        thinking,
+        answer,
         cacheHitPct: cached != null && input != null && input > 0 ? (100 * cached) / input : null,
         cost,
-        actualCost: cost == null ? null : cost * quotaMultiplierOf(turn.model_id, pricing),
+        actualCost: cost == null ? null : cost * multiplier,
+        multiplier,
         ttft: cleanNum(turn.ttft_ms),
         latency: cleanNum(turn.latency_ms),
       });
@@ -844,6 +1238,7 @@ export interface UsageSummaryResult {
     latency: number;
     timed: number;
     cost_usd: number | null;
+    actual_cost_usd: number | null;
     tokens: number;
     cacheInput: number;
     cacheMatched: number;
@@ -852,6 +1247,7 @@ export interface UsageSummaryResult {
   incidents: CacheFlipIncident[];
   waste: number;
   wasteCost: number | null;
+  actualWasteCost: number | null;
   models: DistributionRow[];
   workspaces: DistributionRow[];
   kinds: DistributionRow[];
@@ -895,6 +1291,7 @@ export function summarizeUsage(
     latency: 0,
     timed: 0,
     cost_usd: null as number | null,
+    actual_cost_usd: null as number | null,
     tokens: 0,
     cacheInput: 0,
     cacheMatched: 0,
@@ -918,6 +1315,7 @@ export function summarizeUsage(
     else totals.main++;
     totals.tokens += tokens;
     addCost(totals, row.cost, 'cost_usd');
+    addCost(totals, actualCost, 'actual_cost_usd');
     totals.uncached += row.uncached ?? 0;
     totals.cached += row.cached ?? 0;
     totals.output += row.output ?? 0;
@@ -938,7 +1336,7 @@ export function summarizeUsage(
   const incidents: CacheFlipIncident[] = [];
   const paths = new Map<string, DistributionRow>();
   let waste = 0;
-  const wasteCostHolder = { cost_usd: null as number | null };
+  const wasteCostHolder = { cost_usd: null as number | null, actual_cost_usd: null as number | null };
   const seen = new Set<CallRow>();
 
   for (const incident of coaching?.flip_incidents ?? coaching?.top_incidents ?? []) {
@@ -979,6 +1377,7 @@ export function summarizeUsage(
     addToGroup(ensureGroup(paths, path, path), tokens, cost, actualWaste);
     waste += tokens;
     addCost(wasteCostHolder, cost, 'cost_usd');
+    addCost(wasteCostHolder, actualWaste, 'actual_cost_usd');
   }
 
   ensureGroup(kinds, 'main', '主会话');
@@ -1066,6 +1465,7 @@ export function summarizeUsage(
     incidents,
     waste,
     wasteCost: wasteCostHolder.cost_usd,
+    actualWasteCost: wasteCostHolder.actual_cost_usd,
     models: sortGroups(models),
     workspaces: sortGroups(workspaces),
     kinds: sortGroups(kinds),
@@ -1094,7 +1494,8 @@ export function exportCallsToCsv(rows: CallRow[]): void {
     '输出 Token',
     '思考 Token',
     '缓存命中率',
-    '等效 API 费用（USD）',
+    '订阅实际费用（USD）',
+    '标准 API 费用（USD）',
     '首字耗时（ms）',
     '总耗时（ms）',
   ];
@@ -1115,6 +1516,7 @@ export function exportCallsToCsv(rows: CallRow[]): void {
         r.output,
         r.thinking || '',
         r.cacheHitPct != null ? `${r.cacheHitPct.toFixed(1)}%` : '—',
+        r.actualCost ?? r.cost,
         r.cost,
         r.ttft,
         r.latency,

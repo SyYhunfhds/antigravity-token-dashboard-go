@@ -1,8 +1,9 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { Line } from 'react-chartjs-2';
-import type { ChartOptions } from 'chart.js';
-import type { CurrencyMode, OverviewBucket } from '../types/telemetry';
+import type { Chart as ChartJS, ChartOptions } from 'chart.js';
+import type { ChartZoomRange, CurrencyMode, OverviewBucket } from '../types/telemetry';
 import { formatMoney, formatTokens } from '../lib/format';
+import { formatZoomSpan, useChartZoom } from '../lib/useChartZoom';
 import '../lib/chartSetup';
 
 interface TokenUsageTrendProps {
@@ -11,6 +12,8 @@ interface TokenUsageTrendProps {
   family: boolean;
   currency: CurrencyMode;
   gbpRate: number;
+  zoomRange?: ChartZoomRange | null;
+  onZoomChange?: (next: ChartZoomRange | null) => void;
 }
 
 export function TokenUsageTrend({
@@ -19,7 +22,24 @@ export function TokenUsageTrend({
   family,
   currency,
   gbpRate,
+  zoomRange = null,
+  onZoomChange,
 }: TokenUsageTrendProps) {
+  const chartRef = useRef<ChartJS<'line'> | null>(null);
+  const { containerRef, brush, currentRange, isZoomed, isPanning, onMouseDown, onDoubleClick } = useChartZoom({
+    total: trendData.length,
+    zoomRange,
+    onZoomChange: onZoomChange ?? (() => undefined),
+    chartRef,
+  });
+
+  const visibleData = useMemo(
+    () => (currentRange ? trendData.slice(currentRange.start, currentRange.end + 1) : trendData),
+    [trendData, currentRange],
+  );
+
+  const zoomSpanText = useMemo(() => formatZoomSpan(trendData, currentRange), [trendData, currentRange]);
+
   const useDetailed = useMemo(
     () => !family || trendData.some((d) => Boolean(d.has_breakdown)),
     [family, trendData],
@@ -38,15 +58,15 @@ export function TokenUsageTrend({
   );
 
   const chartData = useMemo(() => {
-    if (!trendData.length) return null;
-    const labels = trendData.map((d) => d.date);
+    if (!visibleData.length) return null;
+    const labels = visibleData.map((d) => d.date);
     if (!useDetailed) {
       return {
         labels,
         datasets: [
           {
             label: 'Token',
-            data: trendData.map((d) => d.total_tokens ?? 0),
+            data: visibleData.map((d) => d.total_tokens ?? 0),
             borderColor: colors.input,
             backgroundColor: `${colors.input}20`,
             fill: true,
@@ -65,7 +85,7 @@ export function TokenUsageTrend({
       datasets: [
         {
           label: 'Input',
-          data: trendData.map((d) => d.input_tokens ?? 0),
+          data: visibleData.map((d) => d.input_tokens ?? 0),
           borderColor: colors.input,
           backgroundColor: `${colors.input}20`,
           fill: true,
@@ -77,7 +97,7 @@ export function TokenUsageTrend({
         },
         {
           label: 'Output',
-          data: trendData.map((d) => d.output_tokens ?? 0),
+          data: visibleData.map((d) => d.output_tokens ?? 0),
           borderColor: colors.output,
           backgroundColor: `${colors.output}20`,
           fill: true,
@@ -89,7 +109,7 @@ export function TokenUsageTrend({
         },
         {
           label: 'Cache Read',
-          data: trendData.map((d) => d.cache_read_tokens ?? 0),
+          data: visibleData.map((d) => d.cache_read_tokens ?? 0),
           borderColor: colors.cacheRead,
           backgroundColor: `${colors.cacheRead}20`,
           fill: true,
@@ -101,7 +121,7 @@ export function TokenUsageTrend({
         },
         {
           label: 'Cache Hit Rate',
-          data: trendData.map((d) => {
+          data: visibleData.map((d) => {
             const totalPrompt = (d.input_tokens ?? 0) + (d.cache_read_tokens ?? 0);
             return totalPrompt > 0 ? ((d.cache_read_tokens ?? 0) / totalPrompt) * 100 : null;
           }),
@@ -119,12 +139,13 @@ export function TokenUsageTrend({
         },
       ],
     };
-  }, [trendData, useDetailed, colors]);
+  }, [visibleData, useDetailed, colors]);
 
   const options: ChartOptions<'line'> = useMemo(
     () => ({
       responsive: true,
       maintainAspectRatio: false,
+      animation: isZoomed ? false : undefined,
       interaction: { intersect: false, mode: 'index' },
       plugins: {
         legend: {
@@ -147,12 +168,12 @@ export function TokenUsageTrend({
               return `${ctx.dataset.label}: ${formatTokens(Number(ctx.raw))}`;
             },
             footer: (items) => {
-              const bucket = trendData[items[0]?.dataIndex ?? -1];
+              const bucket = visibleData[items[0]?.dataIndex ?? -1];
               if (!bucket) return '';
               const std = bucket.cost_usd;
               const actual = bucket.actual_cost_usd !== undefined ? bucket.actual_cost_usd : std;
               if (actual == null && std == null) return '';
-              if (actual != null && std != null && Math.abs(actual - std) > 1e-6) {
+              if (actual != null && std != null) {
                 return `实际 ${formatMoney(actual, currency, gbpRate)} · 标准 ${formatMoney(std, currency, gbpRate)}`;
               }
               return `实际 ${formatMoney(actual ?? std, currency, gbpRate)}`;
@@ -189,15 +210,52 @@ export function TokenUsageTrend({
         },
       },
     }),
-    [colors, trendData, useDetailed, currency, gbpRate],
+    [colors, visibleData, useDetailed, currency, gbpRate, isZoomed],
   );
 
   return (
     <div className="dash-card min-w-0 p-4">
-      <h3 className="mb-4 text-sm font-semibold text-slate-900 dark:text-white">Token 使用趋势</h3>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Token 使用趋势</h3>
+        {isZoomed && (
+          <div className="flex items-center gap-2">
+            {zoomSpanText && (
+              <span className="font-mono-num rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                {zoomSpanText}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => onZoomChange?.(null)}
+              className="cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+            >
+              重置缩放
+            </button>
+          </div>
+        )}
+      </div>
       {chartData ? (
-        <div className="h-52">
-          <Line data={chartData} options={options} />
+        <div
+          ref={containerRef}
+          onMouseDown={onMouseDown}
+          onDoubleClick={onDoubleClick}
+          title="滚轮缩放时间轴 · 框选放大 · 缩放后拖拽平移 · 双击重置"
+          className={`relative h-52 select-none ${
+            isPanning ? 'cursor-grabbing' : isZoomed ? 'cursor-grab' : 'cursor-crosshair'
+          }`}
+        >
+          <Line ref={chartRef} data={chartData} options={options} />
+          {brush && brush.widthPx >= 4 && (
+            <div
+              className="pointer-events-none absolute border border-blue-500/80 bg-blue-500/15 dark:border-sky-400/80 dark:bg-sky-400/20"
+              style={{
+                left: `${brush.leftPx}px`,
+                width: `${brush.widthPx}px`,
+                top: `${brush.topPx}px`,
+                height: `${brush.heightPx}px`,
+              }}
+            />
+          )}
         </div>
       ) : (
         <div className="flex h-52 items-center justify-center text-sm text-slate-500 dark:text-slate-400">

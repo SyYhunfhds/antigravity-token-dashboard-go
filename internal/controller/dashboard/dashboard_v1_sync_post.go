@@ -8,19 +8,19 @@ import (
 )
 
 func (c *ControllerV1) SyncPost(ctx context.Context, req *v1.SyncPostReq) (res *v1.SyncPostRes, err error) {
-	if !c.checkDashboardAction(ctx, "sync", true) {
+	if !c.checkDashboardAction(ctx, string(ActionSync), true) {
 		return nil, nil
 	}
-	auto := req.Auto == "1"
-	st := c.sched.Request(!auto)
-	syncing, _ := st["syncing"].(bool)
-	queued, _ := st["queued"].(bool)
-	revision, _ := st["revision"].(int)
-	out := &v1.SyncPostRes{
-		Syncing:  syncing,
-		Queued:   queued,
-		Revision: revision,
-	}
+	var (
+		auto = FlagVal(req.Auto) == FlagOn
+		st   = c.sched.Request(!auto)
+		out  = &v1.SyncPostRes{
+			Syncing:   st.Syncing,
+			Uploading: st.Uploading,
+			Queued:    st.Queued,
+			Revision:  st.Revision,
+		}
+	)
 	c.writeJSON(ctx, http.StatusAccepted, out)
 	return nil, nil
 }

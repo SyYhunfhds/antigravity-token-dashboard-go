@@ -14,6 +14,13 @@ type ActionName string
 
 const (
 	ActionTeam ActionName = "team-usage"
+	ActionSync ActionName = "sync"
+)
+
+type FlagVal string
+
+const (
+	FlagOn FlagVal = "1"
 )
 
 func toTeamRes(v team.GroupView) *v1.TeamUsageGetRes {
@@ -54,6 +61,12 @@ func toTeamRes(v team.GroupView) *v1.TeamUsageGetRes {
 		res.Hourly = &hourly
 		res.CycleSplits = &splits
 		res.MemberColors = &colors
+		if len(v.AccountQuota) > 0 {
+			var (
+				quota = v.AccountQuota
+			)
+			res.AccountQuota = &quota
+		}
 	}
 	return res
 }
@@ -72,7 +85,8 @@ func (c *ControllerV1) TeamUsageGet(ctx context.Context, req *v1.TeamUsageGetReq
 	}
 
 	var (
-		view = c.teamCli.ViewGroup(ctx, groupID, req.Revision)
+		force = FlagVal(strings.TrimSpace(req.Force)) == FlagOn
+		view  = c.teamCli.ViewGroup(ctx, groupID, req.Revision, force)
 	)
 	return toTeamRes(view), nil
 }
