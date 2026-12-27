@@ -4,17 +4,32 @@
 
 基于 **GoFrame v2**（`gf build` / `gcfg` / `gdb` / `glog` / `gf gen dao` / `gf gen ctrl`）+ **`samber/do/v2`** + **`creasty/defaults`** + **React 19 + Tailwind CSS v4** + **`//go:embed`** 构建的**第三方跨平台单文件客户端**。支持 **Windows / macOS / Linux** 六平台，前端 SPA、模型目录与定价配置全部编译进可执行文件，开箱即用，无需安装 Python 或 Node.js。
 
-## 项目定位与兼容性说明
+## 项目定位与上游兼容性说明
 
 > [!IMPORTANT]
-> 请在使用前确认本项目的定位与兼容边界，避免将其误认为公开原版的直接替代品：
+> 本项目为**第三方跨平台单文件客户端**，不包含远端服务端实现。使用前请先了解本项目与 GitHub 同名公开原版及社区衍生分支的对接与兼容边界：
 
-1. **仅提供第三方客户端，不包含服务端实现**：
-   - 本仓库只包含本地遥测采集、本地 Web 看板与系统托盘客户端，**不包含**家庭组遥测汇总与共享配额的远端服务端代码。
-   - 仅查看**个人本机用量**时可完全离线运行；如需使用**家庭组汇总 / 共享额度**功能，需要自行连接对应分支作者维护的家庭组服务端（或自行部署兼容同套 `/v1/usage` 协议的服务端），并在设置页或 `config.yaml` 中填入服务端地址与证书。
-2. **基于衍生分支重写，不保证兼容 GitHub 上最初公开的同名原版**：
-   - 在 GitHub 上可以搜索到最初公开的同名项目 `antigravity-token-dashboard`，但本项目实际重写并对齐的是**另一位维护者在其基础上独立演进的衍生 Fork 分支**（额外扩展了家庭组汇总、多组切换、共享周期额度、订阅倍率等机制）。
-   - 本项目**不保证**能与最初公开的 `antigravity-token-dashboard` 仓库在数据结构、配置或家庭组接口上保持兼容或直接互换；如果你希望使用最初公开原版，请直接前往原版仓库。
+1. **纯离线个人看板（所有 Antigravity 用户开箱即用）**：
+   - 默认关闭家庭组同步（`team_enabled: false`），直接以只读方式（`mode=ro`）读取本机 `~/.gemini/antigravity`（及 `-cli` / `-ide`）SQLite / Protobuf 遥测数据，并通过本机语言服务 Connect-RPC 获取实时配额；**无需任何远端服务端**即可完整使用个人用量、配额追踪、调用明细与模型价格折算功能。
+2. **家庭组 / 多组汇总功能（不含服务端，需对接兼容服务端）**：
+   - 本仓库**不包含**家庭组汇总与共享额度的远端服务端代码。
+   - 如需使用家庭组用量汇总、共享周期配额、成员配色、跨组只读切换与全组汇总，必须连接维护者 `MengLeiFudge` 的衍生分支（`MengLeiFudge/antigravity-token-dashboard`）所提供的家庭组服务端（或自行实现兼容同套 `/v1/usage` 协议的服务端），并在 Web「设置」页、`config.yaml` 或 `agteam://` 连接串中配置服务端地址与 CA 证书。
+3. **与 GitHub 公开原版 [`Eneasf/antigravity-token-dashboard`](https://github.com/Eneasf/antigravity-token-dashboard) 的关系**：
+   - 最初在 GitHub 上公开的同名原版 `Eneasf/antigravity-token-dashboard`（MIT）是**纯本地离线**的 Python 遥测看板与 macOS Swift `AntigravityBar` 菜单栏应用，**其本身并不包含任何远端家庭组服务端或 `/v1/usage` 协议**。
+   - 本项目重写并持续对齐的是 `MengLeiFudge/antigravity-token-dashboard` 衍生分支的界面与同步协议（日常特性回迁 PR 亦仅面向该衍生分支）。与最初公开原版之间仅共享相同的 Antigravity 本机数据源，**不保证**在界面模块、配置文件、状态文件（如 `~/.antigravity_quota_status.json`）或扩展功能上双向兼容或直接互换。
+
+### 功能与服务端对接兼容性一览
+
+| 功能模块 | 本项目（`SyYhunfhds` Go 客户端） | 公开原版（`Eneasf`） | 衍生分支（`MengLeiFudge`） | 兼容与对接说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| **本机 SQLite / Protobuf 遥测读取** | ✅ 只读解析 | ✅ 只读解析 | ✅ 只读解析 | 三者读取同一套 Antigravity 本机运行库，完全独立无冲突 |
+| **本机语言服务 RPC 实时配额** | ✅ 支持 | ✅ 支持 | ✅ 支持 | 均直连本机语言服务；本项目不读写原版 `~/.antigravity_quota_status.json` |
+| **纯离线个人看板** | ✅ 开箱即用 | ✅ 原生支持 | ✅ 支持 | 无需任何远端服务端即可离线使用 |
+| **家庭组 `/v1/usage` 同步**（共享配额、`cycle_splits`、成员配色、多组切换/全组汇总） | ✅ 客户端兼容（不含服务端） | ❌ 无此功能（纯本地） | ✅ 含完整服务端与客户端 | **仅可对接 `MengLeiFudge` 服务端或同协议自建服务端**，与 `Eneasf` 原版无服务端互通 |
+| **本地家庭组状态文件互通**（`team-usage.db` / `shared_quota.json`） | ✅ 共用同一目录格式 | ❌ 不适用 | ✅ 原生格式 | 与 `MengLeiFudge` 客户端无缝共享 `~/.antigravity-token-dashboard` |
+| **模型目录与订阅倍率费率** | ✅ 内嵌 + 兼容动态目录缓存 | ✅ 本地 `models.json` / `pricing.json` | ✅ 仓库配置 + 服务端动态目录 | 对齐 `MengLeiFudge` 订阅倍率与动态目录，不读取原版外部 `config/pricing.json` |
+| **原版专属模块**（Swift `AntigravityBar`、What-If 模拟器、Swarm DAG、Git 分支归因） | ❌ 未移植 | ✅ 原生支持 | ⚠️ 已精简/部分保留 | 如需这些原版专属模块，请直接使用 `Eneasf` 公开原版 |
+| **开机自启与自动更新** | ✅ 三端自启 + GitHub Releases 更新 | macOS `launchd` / 无自动更新 | Win/Mac 自启 + 私有服务更新 | 各自独立；与 Python 版同用 `18765` 端口时需先停用旧版自启 |
 
 ## 快速启动
 
@@ -139,4 +154,4 @@ dashboard:
 本项目采用 **[MIT + No Capture License (MITNC-1.1)](LICENSE)**（源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)，SPDX：`LicenseRef-MITNC-1.1`）发布：
 - 除协议第 2 条定义的受限主体（Excluded Parties，例如在公众模型与特权/内部模型间实施不对称研究限制或 VIP 封闭门控的基础模型训练方及其采集/训练管线）外，所有个人与组织均享有与 MIT 协议同等的自由使用、修改、分发与商用权限。
 - 因包含受限主体排除条款，本协议在 OSI 定义下属于 **Source-Available（源码可用）** 协议而非 OSI Open Source 协议。
-- 上游致谢：本项目为基于 `antigravity-token-dashboard` 社区衍生分支协议独立重写的 GoFrame v2 + React 第三方单文件客户端，不含远端服务端实现，亦不保证与最初公开的同名上游仓库双向兼容。
+- 上游致谢：本项目为基于 `MengLeiFudge/antigravity-token-dashboard`（衍生自 MIT 协议公开原版 [`Eneasf/antigravity-token-dashboard`](https://github.com/Eneasf/antigravity-token-dashboard)）的界面与 `/v1/usage` 同步协议独立重写的 GoFrame v2 + React 第三方单文件客户端，不含远端服务端实现，亦不保证与最初公开原版双向兼容。
