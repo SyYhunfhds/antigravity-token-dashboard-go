@@ -1,6 +1,7 @@
 import type {
   AutostartState,
   DashboardSettings,
+  PricingModel,
   SettingsResponse,
   SyncState,
   TeamBundleExportRes,
@@ -12,6 +13,7 @@ import type {
   TurnsStore,
   UpdateStatusPayload,
 } from '../types/telemetry';
+import { androidInvoke, isAndroidApp } from './androidBridge';
 
 declare global {
   interface Window {
@@ -97,6 +99,14 @@ export async function fetchTurnsData(revision?: string): Promise<TurnsStore | nu
 }
 
 export async function postTheme(theme: ThemeMode): Promise<void> {
+  if (isAndroidApp()) {
+    try {
+      await androidInvoke('set_theme', { theme });
+    } catch {
+      // ignore
+    }
+    return;
+  }
   try {
     await fetch('/__dashboard/theme', {
       method: 'POST',
@@ -143,6 +153,13 @@ export async function getTeamUsage(
   group?: string,
   force = false,
 ): Promise<{ status: number; data: TeamUsagePayload | null }> {
+  if (isAndroidApp()) {
+    return androidInvoke<{ status: number; data: TeamUsagePayload | null }>('get_team_usage', {
+      revision: revision || '',
+      group: group || '',
+      force,
+    });
+  }
   const params = new URLSearchParams();
   if (group) params.set('group', group);
   if (revision) params.set('revision', revision);
@@ -204,6 +221,13 @@ export async function postAutostart(enabled: boolean): Promise<AutostartState> {
 }
 
 export async function getUpdateStatus(): Promise<UpdateStatusPayload | null> {
+  if (isAndroidApp()) {
+    try {
+      return await androidInvoke<UpdateStatusPayload>('get_update');
+    } catch {
+      return null;
+    }
+  }
   try {
     const res = await fetch('/__dashboard/update', {
       method: 'GET',
@@ -218,6 +242,9 @@ export async function getUpdateStatus(): Promise<UpdateStatusPayload | null> {
 }
 
 export async function checkForUpdate(): Promise<UpdateStatusPayload> {
+  if (isAndroidApp()) {
+    return androidInvoke<UpdateStatusPayload>('check_update');
+  }
   const res = await fetch('/__dashboard/update', {
     method: 'POST',
     headers: {
@@ -258,6 +285,9 @@ export async function postStopDashboard(): Promise<number> {
 }
 
 export async function fetchSettings(): Promise<SettingsResponse> {
+  if (isAndroidApp()) {
+    return androidInvoke<SettingsResponse>('get_settings');
+  }
   const res = await fetch('/__dashboard/settings', {
     method: 'GET',
     headers: { 'X-Dashboard-Action': 'settings' },
@@ -271,6 +301,9 @@ export async function fetchSettings(): Promise<SettingsResponse> {
 }
 
 export async function saveSettings(settings: DashboardSettings): Promise<SettingsResponse> {
+  if (isAndroidApp()) {
+    return androidInvoke<SettingsResponse>('save_settings', settings);
+  }
   const res = await fetch('/__dashboard/settings', {
     method: 'POST',
     headers: {
@@ -300,6 +333,9 @@ export async function exportTeamBundle(): Promise<TeamBundleExportRes> {
 }
 
 export async function importTeamBundle(uri: string, applyGroup: boolean): Promise<TeamBundleImportRes> {
+  if (isAndroidApp()) {
+    return androidInvoke<TeamBundleImportRes>('import_bundle', { uri, apply_group: applyGroup });
+  }
   const res = await fetch('/__dashboard/team-bundle/import', {
     method: 'POST',
     headers: {
@@ -313,4 +349,40 @@ export async function importTeamBundle(uri: string, applyGroup: boolean): Promis
     throw new Error(payload?.error || `HTTP ${res.status}`);
   }
   return payload;
+}
+
+interface RawPricingCatalog {
+  currency?: { usd_to_gbp_fx_rate?: number };
+  subscription?: {
+    quota_limits?: {
+      gemini_weekly_capacity_usd?: number;
+      claude_weekly_capacity_usd?: number;
+    };
+  };
+  models?: Record<string, PricingModel>;
+}
+
+export async function fetchAndroidPricingData(): Promise<TelemetryData> {
+  let raw: RawPricingCatalog | null = null;
+  try {
+    const res = await fetch('./pricing.json', { cache: 'force-cache' });
+    if (res.ok) {
+      raw = (await res.json()) as RawPricingCatalog;
+    }
+  } catch {
+    // fallback to minimal defaults below
+  }
+  const gbpRate = raw?.currency?.usd_to_gbp_fx_rate ?? 0.79;
+  const geminiCap = raw?.subscription?.quota_limits?.gemini_weekly_capacity_usd ?? 2400;
+  const claudeCap = raw?.subscription?.quota_limits?.claude_weekly_capacity_usd ?? 56;
+  return {
+    summary: { gbp_per_usd: gbpRate },
+    quotas: {
+      providers: {
+        gemini: { weekly: { capacity_usd: geminiCap } },
+        claude_gpt: { weekly: { capacity_usd: claudeCap } },
+      },
+    },
+    pricing_models: raw?.models ?? {},
+  };
 }

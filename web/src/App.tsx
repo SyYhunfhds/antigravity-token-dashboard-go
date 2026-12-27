@@ -27,13 +27,16 @@ import type {
 import {
   applyUpdate,
   checkForUpdate,
+  fetchAndroidPricingData,
   fetchMeta,
+  fetchSettings,
   fetchTelemetryData,
   fetchTurnsData,
   getAutostart,
   getSyncStatus,
   getTeamUsage,
   getUpdateStatus,
+  importTeamBundle,
   isLocalLiveHost,
   postAutostart,
   postStopDashboard,
@@ -41,6 +44,7 @@ import {
   postTheme,
   triggerSync,
 } from './lib/api';
+import { getPendingAndroidBundle, isAndroidApp } from './lib/androidBridge';
 import {
   TEAM_ALL_GROUPS_ID,
   collectAllCallRows,
@@ -77,6 +81,12 @@ const DEFAULT_USAGE_FILTERS: UsageFilterValues = {
 const NAV_ITEMS: { id: TabId; domId: string; hash: string; label: string; icon: typeof Activity }[] = [
   { id: 'overview', domId: 'tab-now', hash: '#/now', label: '实时概览', icon: Activity },
   { id: 'usage', domId: 'tab-sessions', hash: '#/sessions', label: '使用记录', icon: BarChart3 },
+  { id: 'rates', domId: 'tab-rates', hash: '#/rates', label: '模型价格', icon: Tag },
+  { id: 'settings', domId: 'tab-settings', hash: '#/settings', label: '设置', icon: Settings },
+];
+
+const ANDROID_NAV_ITEMS: { id: TabId; domId: string; hash: string; label: string; icon: typeof Activity }[] = [
+  { id: 'overview', domId: 'tab-now', hash: '#/now', label: '家庭组', icon: Activity },
   { id: 'rates', domId: 'tab-rates', hash: '#/rates', label: '模型价格', icon: Tag },
   { id: 'settings', domId: 'tab-settings', hash: '#/settings', label: '设置', icon: Settings },
 ];
@@ -217,9 +227,15 @@ function getInitialUsageSubTab(): UsageSubTab {
 }
 
 export function App() {
+  const androidMode = isAndroidApp();
+  const navItems = androidMode ? ANDROID_NAV_ITEMS : NAV_ITEMS;
+
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [currency, setCurrency] = useState<CurrencyMode>(getInitialCurrency);
-  const [activeTab, setActiveTab] = useState<TabId>(getInitialTab);
+  const [activeTab, setActiveTab] = useState<TabId>(() => {
+    const initial = getInitialTab();
+    return androidMode && initial === 'usage' ? 'overview' : initial;
+  });
   const [usageSubTab, setUsageSubTab] = useState<UsageSubTab>(getInitialUsageSubTab);
   const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(getInitialSidebarExpanded);
 
@@ -231,9 +247,10 @@ export function App() {
 
   const [overviewScope, setOverviewScope] = usePersistedState<OverviewScope>(
     `${PREF_PREFIX}overview_scope`,
-    'personal',
+    androidMode ? 'family' : 'personal',
     isOverviewScope,
   );
+  const effectiveScope: OverviewScope = androidMode ? 'family' : overviewScope;
   const [peekGroup, setPeekGroup] = usePersistedState<string>(
     `${PREF_PREFIX}peek_group`,
     '',
@@ -246,6 +263,7 @@ export function App() {
   const [uploading, setUploading] = useState(false);
   const [stopped, setStopped] = useState(false);
   const [stopMessage, setStopMessage] = useState('');
+  const [bundleToast, setBundleToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const [teamEnabled, setTeamEnabled] = useState<boolean>(() => isLocalLiveHost());
   const [teamUsage, setTeamUsage] = useState<TeamUsagePayload | null>(null);
@@ -293,11 +311,11 @@ export function App() {
     }
     if (persistBackend) {
       const localMeta = document.querySelector('meta[name="dashboard-local-theme"]')?.getAttribute('content');
-      if (localMeta || isLocalLiveHost()) {
+      if (androidMode || localMeta || isLocalLiveHost()) {
         void postTheme(next);
       }
     }
-  }, []);
+  }, [androidMode]);
 
   useEffect(() => {
     const localMeta = document.querySelector('meta[name="dashboard-local-theme"]')?.getAttribute('content');
@@ -316,21 +334,25 @@ export function App() {
     writeStored(`${PREF_PREFIX}usage_subtab_v2`, next);
   }, []);
 
-  const switchTab = useCallback((tab: TabId, updateHash = true) => {
-    setActiveTab(tab);
-    writeStored(`${PREF_PREFIX}active_tab`, tab);
-    try {
-      if (updateHash) {
-        const nav = NAV_ITEMS.find((item) => item.id === tab);
-        const nextHash = nav ? nav.hash : `#/${tab}`;
-        if (window.location.hash !== nextHash) {
-          window.history.replaceState(null, '', nextHash);
+  const switchTab = useCallback(
+    (tab: TabId, updateHash = true) => {
+      const safeTab = androidMode && tab === 'usage' ? 'overview' : tab;
+      setActiveTab(safeTab);
+      writeStored(`${PREF_PREFIX}active_tab`, safeTab);
+      try {
+        if (updateHash) {
+          const nav = navItems.find((item) => item.id === safeTab);
+          const nextHash = nav ? nav.hash : `#/${safeTab}`;
+          if (window.location.hash !== nextHash) {
+            window.history.replaceState(null, '', nextHash);
+          }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
-    }
-  }, []);
+    },
+    [androidMode, navItems],
+  );
 
   useEffect(() => {
     const onHashChange = () => {
@@ -374,7 +396,7 @@ export function App() {
   }, [toggleSidebar]);
 
   // Sync document.title with active page
-  const activePageTitle = NAV_ITEMS.find((n) => n.id === activeTab)?.label || '用量看板';
+  const activePageTitle = navItems.find((n) => n.id === activeTab)?.label || '用量看板';
   useEffect(() => {
     document.title = `${activePageTitle} · Antigravity 用量看板`;
   }, [activePageTitle]);
@@ -551,8 +573,63 @@ export function App() {
     [setPeekGroup, refreshTeamUsage],
   );
 
+  const handleImportAndroidBundle = useCallback(
+    async (uri: string) => {
+      const trimmed = uri.trim();
+      if (!trimmed) return;
+      try {
+        const res = await importTeamBundle(trimmed, true);
+        teamRevMapRef.current.clear();
+        setTeamSnapshots(new Map());
+        setPeekGroup('');
+        setTeamEnabled(true);
+        switchTab('overview');
+        setBundleToast({
+          kind: 'ok',
+          text: res.group_applied && res.group
+            ? `已导入家庭组配置并切换至「${res.group}」`
+            : '已导入家庭组配置，正在同步数据…',
+        });
+        setTimeout(() => setBundleToast(null), 4500);
+        setTimeout(() => {
+          void refreshTeamUsage('', true);
+        }, 120);
+      } catch (err) {
+        setBundleToast({
+          kind: 'err',
+          text: err instanceof Error ? `导入失败：${err.message}` : '导入连接串失败',
+        });
+        setTimeout(() => setBundleToast(null), 5000);
+      }
+    },
+    [refreshTeamUsage, setPeekGroup, switchTab],
+  );
+
   // Initial load
   useEffect(() => {
+    if (androidMode) {
+      void fetchAndroidPricingData().then((pricingData) => setData(pricingData));
+      void postTheme(theme);
+      void fetchSettings()
+        .then((res) => {
+          const enabled = Boolean(res.settings.telemetry.team_url?.trim());
+          setTeamEnabled(enabled);
+          if (enabled) {
+            void refreshTeamUsage(undefined, true);
+          }
+        })
+        .catch(() => setTeamEnabled(false));
+      void getUpdateStatus().then((st) => st && setUpdateInfo(st));
+      void getPendingAndroidBundle()
+        .then((uri) => {
+          if (uri) void handleImportAndroidBundle(uri);
+        })
+        .catch(() => {
+          // ignore
+        });
+      return;
+    }
+
     void loadFullTelemetry();
     if (isLocalLiveHost()) {
       void refreshTeamUsage();
@@ -566,11 +643,30 @@ export function App() {
         }
       });
     }
-  }, [loadFullTelemetry, refreshTeamUsage]);
+  }, [androidMode, loadFullTelemetry, refreshTeamUsage, handleImportAndroidBundle]);
+
+  // Listen for Android agteam:// deep-link intents
+  useEffect(() => {
+    if (!androidMode) return;
+    const onBundle = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (typeof detail === 'string' && detail.trim()) {
+        void handleImportAndroidBundle(detail);
+      }
+    };
+    window.addEventListener('ag-android-bundle', onBundle);
+    return () => window.removeEventListener('ag-android-bundle', onBundle);
+  }, [androidMode, handleImportAndroidBundle]);
 
   // 5s polling for meta.json changes + sync status + minute clock tick (paused while hidden)
   useEffect(() => {
     if (stopped) return;
+    if (androidMode) {
+      const timer = setInterval(() => {
+        if (!document.hidden) setNow(Date.now());
+      }, 30_000);
+      return () => clearInterval(timer);
+    }
     const timer = setInterval(async () => {
       if (document.hidden) return;
       setNow(Date.now());
@@ -600,17 +696,17 @@ export function App() {
       }
     }, 5000);
     return () => clearInterval(timer);
-  }, [stopped, data]);
+  }, [androidMode, stopped, data]);
 
   // Family team-usage polling (paused while hidden)
   useEffect(() => {
     if (!teamEnabled || stopped) return;
-    const interval = overviewScope === 'family' ? 5000 : 15000;
+    const interval = androidMode ? 15000 : effectiveScope === 'family' ? 5000 : 15000;
     const timer = setInterval(() => {
       if (!document.hidden) void refreshTeamUsage();
     }, interval);
     return () => clearInterval(timer);
-  }, [teamEnabled, stopped, overviewScope, refreshTeamUsage]);
+  }, [androidMode, teamEnabled, stopped, effectiveScope, refreshTeamUsage]);
 
   // Periodic update status refresh (every 10 min while visible)
   useEffect(() => {
@@ -664,6 +760,10 @@ export function App() {
     const onVisibility = () => {
       if (document.hidden) return;
       setNow(Date.now());
+      if (androidMode) {
+        if (teamEnabled) void refreshTeamUsage();
+        return;
+      }
       void loadFullTelemetry();
       if (teamEnabled) void refreshTeamUsage();
       if (isLocalLiveHost()) {
@@ -682,7 +782,7 @@ export function App() {
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [stopped, teamEnabled, loadFullTelemetry, refreshTeamUsage]);
+  }, [androidMode, stopped, teamEnabled, loadFullTelemetry, refreshTeamUsage]);
 
   // Outside click to close overflow menu
   useEffect(() => {
@@ -704,6 +804,19 @@ export function App() {
 
   const handleManualSync = async () => {
     if (stopped || syncing || uploading) return;
+    if (androidMode) {
+      if (!teamEnabled) {
+        switchTab('settings');
+        return;
+      }
+      setSyncing(true);
+      try {
+        await refreshTeamUsage(undefined, true);
+      } finally {
+        setSyncing(false);
+      }
+      return;
+    }
     setSyncing(true);
     const st = await triggerSync(true);
     await loadFullTelemetry();
@@ -898,6 +1011,21 @@ export function App() {
     if (stopped) return '已请求停止';
     if (uploading) return '上传数据中…';
     if (syncing) return '同步中…';
+    if (androidMode) {
+      if (!teamEnabled) return '未配置';
+      if (teamUsage?.lastSync) {
+        const d = new Date(teamUsage.lastSync * 1000);
+        if (!Number.isNaN(d.getTime())) {
+          const hhmm = new Intl.DateTimeFormat(undefined, {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          }).format(d);
+          return `同步于 ${hhmm}`;
+        }
+      }
+      return '点击刷新';
+    }
     if (meta?.generated_at) {
       const d = new Date(meta.generated_at);
       if (!Number.isNaN(d.getTime())) {
@@ -910,7 +1038,7 @@ export function App() {
       }
     }
     return '等待同步';
-  }, [stopped, uploading, syncing, meta?.generated_at]);
+  }, [androidMode, teamEnabled, teamUsage?.lastSync, stopped, uploading, syncing, meta?.generated_at]);
 
   const ownColor = useMemo(() => {
     if (!teamUsage) return null;
@@ -936,7 +1064,8 @@ export function App() {
 
   return (
     <div className="flex min-h-screen bg-[var(--surface-canvas)] text-[var(--text-primary)]">
-      {/* CPAMC-Style Collapsible Left Sidebar (Desktop) */}
+      {/* CPAMC-Style Collapsible Left Sidebar (Desktop Only) */}
+      {!androidMode && (
       <aside
         aria-label="主导航"
         className={`sticky top-0 z-30 hidden h-screen shrink-0 flex-col border-r border-[var(--card-border)] bg-[var(--surface-subdock)] transition-[width] duration-200 md:flex ${
@@ -1091,10 +1220,23 @@ export function App() {
           )}
         </div>
       </aside>
+      )}
 
       {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col pb-16 md:pb-0">
-        <div className="mx-auto w-full max-w-[1440px] px-4 py-5 sm:px-6">
+      <div className={`flex min-w-0 flex-1 flex-col ${androidMode ? 'pb-20' : 'pb-16 md:pb-0'}`}>
+        <div className="mx-auto w-full max-w-[1440px] px-3.5 py-4 sm:px-6 sm:py-5">
+          {bundleToast && (
+            <div
+              role="status"
+              className={`mb-4 rounded-xl border px-4 py-2.5 text-xs font-medium ${
+                bundleToast.kind === 'err'
+                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              {bundleToast.text}
+            </div>
+          )}
           {isDemo && (
             <div className="mb-4 rounded-xl border border-amber-500/30 border-l-4 border-l-amber-500 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
               <strong className="mr-2">交互演示模式</strong>
@@ -1134,8 +1276,8 @@ export function App() {
                 <span>{freshnessText}</span>
               </button>
 
-              {/* Swatch-less Colored Nickname Button */}
-              {teamUsage && (
+              {/* Swatch-less Colored Nickname Button (Desktop only) */}
+              {!androidMode && teamUsage && (
                 <button
                   type="button"
                   onClick={() => setProfileModalOpen(true)}
@@ -1171,8 +1313,8 @@ export function App() {
 
                 {overflowOpen && (
                   <div className="absolute right-0 z-50 mt-2 w-64 space-y-2.5 rounded-xl border border-[var(--card-border)] bg-[var(--surface-overlay)] p-3 shadow-xl">
-                    {/* Family Group Switcher */}
-                    {teamUsage?.groups && teamUsage.groups.length >= 2 && (
+                    {/* Family Group Switcher (Desktop only) */}
+                    {!androidMode && teamUsage?.groups && teamUsage.groups.length >= 2 && (
                       <div className="space-y-1.5 border-b border-[var(--border-hairline)] pb-2.5">
                         <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                           我的上报归属组
@@ -1207,8 +1349,8 @@ export function App() {
                       </div>
                     )}
 
-                    {/* Autostart Toggle */}
-                    {autostart?.supported && (
+                    {/* Autostart Toggle (Desktop only) */}
+                    {!androidMode && autostart?.supported && (
                       <div className="space-y-1">
                         <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--card-border)] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200">
                           <span>开机自启动</span>
@@ -1238,8 +1380,8 @@ export function App() {
                       </div>
                     )}
 
-                    {/* Mobile Theme & Currency */}
-                    <div className="grid grid-cols-2 gap-1.5 md:hidden">
+                    {/* Mobile / Android Theme & Currency */}
+                    <div className={`grid grid-cols-2 gap-1.5 ${androidMode ? '' : 'md:hidden'}`}>
                       <button
                         type="button"
                         onClick={() => applyCurrency(currency === 'USD' ? 'GBP' : 'USD')}
@@ -1256,8 +1398,8 @@ export function App() {
                       </button>
                     </div>
 
-                    {/* Stop Background Sync */}
-                    {isLocalLiveHost() && !isDemo && (
+                    {/* Stop Background Sync (Desktop only) */}
+                    {!androidMode && isLocalLiveHost() && !isDemo && (
                       <div className="space-y-1 border-t border-[var(--border-hairline)] pt-2">
                         <button
                           type="button"
@@ -1300,8 +1442,9 @@ export function App() {
                 teamUsage={teamUsage}
                 teamSnapshots={teamSnapshots}
                 teamEnabled={teamEnabled}
-                scope={overviewScope}
+                scope={effectiveScope}
                 onScopeChange={(next) => {
+                  if (androidMode) return;
                   setOverviewScope(next);
                   if (next === 'family') void refreshTeamUsage();
                 }}
@@ -1311,11 +1454,14 @@ export function App() {
                 currency={currency}
                 gbpRate={gbpRate}
                 now={now}
-                onOpenProfile={teamUsage ? () => setProfileModalOpen(true) : undefined}
+                androidMode={androidMode}
+                onImportBundle={androidMode ? handleImportAndroidBundle : undefined}
+                onGoToSettings={androidMode ? () => switchTab('settings') : undefined}
+                onOpenProfile={!androidMode && teamUsage ? () => setProfileModalOpen(true) : undefined}
               />
             )}
 
-            {activeTab === 'usage' && (
+            {!androidMode && activeTab === 'usage' && (
               <UsageTab
                 data={data}
                 filters={usageFilters}
@@ -1349,6 +1495,21 @@ export function App() {
                 onCheckUpdate={() => void handleCheckUpdate()}
                 onApplyUpdate={() => void handleApplyUpdate()}
                 onSettingsSaved={(res) => {
+                  const hasTeam = Boolean(res.settings.telemetry.team_enabled && res.settings.telemetry.team_url?.trim());
+                  if (androidMode) {
+                    setTeamEnabled(hasTeam);
+                    teamRevMapRef.current.clear();
+                    setTeamSnapshots(new Map());
+                    if (hasTeam) {
+                      setTimeout(() => {
+                        void refreshTeamUsage(undefined, true);
+                      }, 150);
+                    } else {
+                      setTeamUsage(null);
+                    }
+                    void getUpdateStatus().then((st) => st && setUpdateInfo(st));
+                    return;
+                  }
                   if (res.settings.telemetry.team_enabled) {
                     setTeamEnabled(true);
                     teamRevMapRef.current.clear();
@@ -1368,12 +1529,14 @@ export function App() {
         </div>
       </div>
 
-      {/* Mobile Bottom Navigation (4 items) */}
+      {/* Mobile Bottom Navigation */}
       <nav
         aria-label="移动端导航"
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-[var(--card-border)] bg-[var(--surface-card)] md:hidden"
+        className={`fixed inset-x-0 bottom-0 z-40 grid border-t border-[var(--card-border)] bg-[var(--surface-card)] pb-[env(safe-area-inset-bottom)] ${
+          androidMode ? 'grid-cols-3' : 'grid-cols-4 md:hidden'
+        }`}
       >
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
           const showUpdateDot = item.id === 'settings' && Boolean(updateInfo?.has_update);

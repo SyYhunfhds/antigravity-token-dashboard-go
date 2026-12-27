@@ -151,7 +151,9 @@ export function ModelDistributionChart({
                   {showCalls && <th className="whitespace-nowrap pb-2 pl-2 text-right font-semibold">请求</th>}
                   <th className="whitespace-nowrap pb-2 pl-2 text-right font-semibold">Token</th>
                   {showCost && <th className="whitespace-nowrap pb-2 pl-2 text-right font-semibold">实际</th>}
-                  {showCost && <th className="whitespace-nowrap pb-2 pl-2 text-right font-semibold">标准</th>}
+                  {showCost && (
+                    <th className="hidden whitespace-nowrap pb-2 pl-2 text-right font-semibold sm:table-cell">标准</th>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -215,7 +217,7 @@ export function ModelDistributionChart({
                           </td>
                         )}
                         {showCost && (
-                          <td className="font-mono-num whitespace-nowrap py-1.5 pl-2 text-right text-slate-500 dark:text-slate-400">
+                          <td className="font-mono-num hidden whitespace-nowrap py-1.5 pl-2 text-right text-slate-500 sm:table-cell dark:text-slate-400">
                             {item.cost_usd == null ? '—' : formatMoney(item.cost_usd, currency, gbpRate)}
                           </td>
                         )}
@@ -261,7 +263,7 @@ export function ModelDistributionChart({
                                         </td>
                                       )}
                                       {showCost && (
-                                        <td className="font-mono-num whitespace-nowrap py-1.5 pl-2 pr-1 text-right text-slate-500 dark:text-slate-400">
+                                        <td className="font-mono-num hidden whitespace-nowrap py-1.5 pl-2 pr-1 text-right text-slate-500 sm:table-cell dark:text-slate-400">
                                           {entry.cost_usd == null
                                             ? '—'
                                             : formatMoney(entry.cost_usd, currency, gbpRate)}

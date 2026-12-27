@@ -10,6 +10,10 @@ antigravity-dashboard
 *.dll
 *.so
 *.dylib
+*.apk
+*.keystore
+*.jks
+android/build/
 
 # Frontend dependencies & build outputs (embedded at build time)
 web/node_modules/

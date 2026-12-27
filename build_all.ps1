@@ -36,6 +36,15 @@ if ($LASTEXITCODE -ne 0) {
   throw "gf build (darwin) failed"
 }
 
+# 3b. Build Android WebView APK when Android SDK is configured
+if ($env:ANDROID_HOME -or $env:ANDROID_SDK_ROOT) {
+  Write-Host "Building Android APK (build_android.ps1 -SkipFrontend) ..."
+  & (Join-Path $PSScriptRoot "build_android.ps1") -SkipFrontend
+  if ($LASTEXITCODE -ne 0) {
+    throw "Android APK build failed"
+  }
+}
+
 # 4. Refresh release folder and zip archive matching gf build layout
 Write-Host "Refreshing dist/Antigravity扩展-额度计费.zip ..."
 $distDir = Join-Path $PSScriptRoot "dist\Antigravity扩展-额度计费"

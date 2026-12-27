@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { UpdateState, UpdateStatusPayload } from '../types/telemetry';
 import { formatBytes } from '../lib/format';
+import { isAndroidApp, openExternalUrl } from '../lib/androidBridge';
 
 export const BUSY_UPDATE_STATES: ReadonlySet<UpdateState> = new Set<UpdateState>([
   'downloading',
@@ -201,15 +202,26 @@ export function UpdateBanner({
           )}
 
           {status.release_url && (
-            <a
-              href={status.release_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              查看发布页
-            </a>
+            isAndroidApp() ? (
+              <button
+                type="button"
+                onClick={() => openExternalUrl(status.release_url)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-blue-700"
+              >
+                <Download className="h-3.5 w-3.5" />
+                下载 APK
+              </button>
+            ) : (
+              <a
+                href={status.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                查看发布页
+              </a>
+            )
           )}
 
           {status.can_self_update && !busy && (

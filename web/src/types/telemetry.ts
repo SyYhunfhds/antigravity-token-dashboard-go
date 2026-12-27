@@ -425,6 +425,8 @@ export interface TelemetrySettings {
   team_enabled: boolean;
   team_url: string;
   ca_file: string;
+  ca_pem?: string;
+  default_group?: string;
 }
 
 export interface UpdateSettings {

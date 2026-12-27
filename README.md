@@ -66,6 +66,16 @@ chmod +x open_dashboard_go.sh
 ```
 脚本会自动识别 `linux_amd64` / `linux_386` 架构并在后台启动看板。
 
+### Android 移动端只读看板（APK）
+- **安装方式**：在 GitHub Releases 页面直接下载 `antigravity-dashboard-<version>-android.apk` 并安装（Android 8.0+ / API 26+，体积约 1.5 MB）。
+- **一行连接串快速接入**：
+  1. 在桌面端 Web「设置 → 家庭组快速接入」点击「生成并复制分享连接串」得到 `agteam://...`。
+  2. 在手机上直接点击 `agteam://...` 链接唤起 App，或在首次打开的引导页 /「设置」页粘贴连接串一键导入服务端地址、自定义 CA 证书与推荐家庭组。
+- **严格只读隐私保证**：移动端仅向家庭组服务端发送只读 `GET /v1/usage`（支持 Gzip、ETag `304` 与增量游标），**绝不发送 `POST /v1/usage`**，不调用任何 Google API，也不修改任何成员昵称/配色或归属组。
+- **本地构建 APK**（纯 Android SDK，无需 Gradle / Maven 网络下载）：
+  - Windows：`powershell -ExecutionPolicy Bypass -File .\build_android.ps1`
+  - Linux / macOS：`./build_android.sh`（需设置 `ANDROID_HOME` 并安装 `platforms;android-34+`、`build-tools;34+` 与 JDK 17+）
+
 ## 配置文件说明（遵循 GoFrame v2 `gcfg` 官方规范）
 
 本程序**完全支持零配置启动**，并且**不使用环境变量配置**：

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Home, X } from 'lucide-react';
+import { Home, Link2, Settings, ShieldCheck, X } from 'lucide-react';
 import type {
   ChartZoomRange,
   CurrencyMode,
@@ -53,6 +53,9 @@ interface OverviewTabProps {
   currency: CurrencyMode;
   gbpRate: number;
   now: number;
+  androidMode?: boolean;
+  onImportBundle?: (uri: string) => Promise<void>;
+  onGoToSettings?: () => void;
   onOpenProfile?: () => void;
 }
 
@@ -93,8 +96,14 @@ export function OverviewTab({
   currency,
   gbpRate,
   now,
+  androidMode = false,
+  onImportBundle,
+  onGoToSettings,
   onOpenProfile,
 }: OverviewTabProps) {
+  const [onboardingUri, setOnboardingUri] = useState('');
+  const [onboardingBusy, setOnboardingBusy] = useState(false);
+  const [onboardingErr, setOnboardingErr] = useState('');
   const [range, setRange] = usePersistedState<OverviewRangePreset>(
     `${PREF_PREFIX}overview_range`,
     'last24Hours',
@@ -358,6 +367,93 @@ export function OverviewTab({
     [pinnedRanges],
   );
 
+  const handleOnboardingSubmit = async () => {
+    if (!onImportBundle || onboardingBusy) return;
+    const trimmed = onboardingUri.trim();
+    if (!trimmed) {
+      setOnboardingErr('请先粘贴 agteam:// 连接串。');
+      return;
+    }
+    if (!trimmed.toLowerCase().startsWith('agteam://')) {
+      setOnboardingErr('连接串必须以 agteam:// 开头。');
+      return;
+    }
+    setOnboardingBusy(true);
+    setOnboardingErr('');
+    try {
+      await onImportBundle(trimmed);
+      setOnboardingUri('');
+    } catch (err) {
+      setOnboardingErr(err instanceof Error ? err.message : '导入失败，请检查连接串。');
+    } finally {
+      setOnboardingBusy(false);
+    }
+  };
+
+  if (androidMode && !teamEnabled) {
+    return (
+      <div className="dash-card mx-auto max-w-lg space-y-4 border-blue-500/30 p-5 dark:border-sky-500/30">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-500/12 text-blue-600 dark:bg-sky-500/15 dark:text-sky-400">
+            <Link2 className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">连接家庭组看板</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              粘贴桌面端导出的 <code className="font-mono-num">agteam://</code> 连接串，一键同步服务端地址与 CA 证书。
+            </p>
+          </div>
+        </div>
+
+        <textarea
+          rows={3}
+          value={onboardingUri}
+          onChange={(e) => {
+            setOnboardingUri(e.target.value);
+            if (onboardingErr) setOnboardingErr('');
+          }}
+          placeholder="在此粘贴 agteam://... 连接串"
+          aria-label="家庭组连接串"
+          className="font-mono-num w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+        />
+
+        {onboardingErr && (
+          <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+            {onboardingErr}
+          </p>
+        )}
+
+        <div className="flex flex-col gap-2.5 sm:flex-row">
+          <button
+            type="button"
+            disabled={onboardingBusy || !onboardingUri.trim()}
+            onClick={() => void handleOnboardingSubmit()}
+            className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Link2 className="h-4 w-4" />
+            {onboardingBusy ? '导入中…' : '一键导入并查看'}
+          </button>
+
+          {onGoToSettings && (
+            <button
+              type="button"
+              onClick={onGoToSettings}
+              className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <Settings className="h-4 w-4" />
+              去设置手动填写
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-start gap-2 rounded-xl bg-slate-100/80 px-3 py-2.5 text-[11px] text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+          <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          <span>移动端严格只读：仅发送 GET /v1/usage 拉取家庭组汇总数据，不会上报本地记录或修改成员信息。</span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5">
       <QuotaCards
@@ -485,25 +581,27 @@ export function OverviewTab({
           </div>
 
           {/* P0.1: Unified Scope & Family Group Switcher */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">数据范围:</span>
             <div
               role="group"
               aria-label="数据范围"
-              className="inline-flex h-8 items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900"
+              className="inline-flex h-8 max-w-full items-center overflow-x-auto rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900"
             >
-              <button
-                type="button"
-                aria-pressed={scope === 'personal'}
-                onClick={() => onScopeChange('personal')}
-                className={`inline-flex h-full cursor-pointer items-center rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors ${
-                  scope === 'personal'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                }`}
-              >
-                个人
-              </button>
+              {!androidMode && (
+                <button
+                  type="button"
+                  aria-pressed={scope === 'personal'}
+                  onClick={() => onScopeChange('personal')}
+                  className={`inline-flex h-full cursor-pointer items-center rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                    scope === 'personal'
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  个人
+                </button>
+              )}
 
               {teamGroups.length > 0 ? (
                 <>

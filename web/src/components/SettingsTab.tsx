@@ -19,9 +19,11 @@ import {
   Server,
   Share2,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import type { DashboardSettings, SettingsResponse, UpdateSettings, UpdateStatusPayload } from '../types/telemetry';
 import { exportTeamBundle, fetchSettings, importTeamBundle, saveSettings } from '../lib/api';
+import { clearAndroidCache, isAndroidApp, openExternalUrl } from '../lib/androidBridge';
 import { formatBytes, formatFullTimestamp } from '../lib/format';
 import { isUpdateBusyState, updateStageLabel } from './UpdateBanner';
 
@@ -108,10 +110,13 @@ export function SettingsTab({
   onCheckUpdate,
   onApplyUpdate,
 }: SettingsTabProps) {
+  const androidMode = isAndroidApp();
   const [response, setResponse] = useState<SettingsResponse | null>(null);
   const [draft, setDraft] = useState<DashboardSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState('');
   const [loadError, setLoadError] = useState('');
   const [saveError, setSaveError] = useState('');
   const [saveSuccess, setSaveSuccess] = useState('');
@@ -226,34 +231,51 @@ export function SettingsTab({
     }
   };
 
+  const handleClearAndroidCache = async () => {
+    if (clearingCache) return;
+    setClearingCache(true);
+    setCacheNotice('');
+    try {
+      await clearAndroidCache();
+      setCacheNotice('已清除本地缓存快照，下次返回家庭组页将重新拉取。');
+      if (response) onSettingsSaved?.(response);
+    } catch (err) {
+      setCacheNotice(err instanceof Error ? `清除失败：${err.message}` : '清除缓存失败');
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
   const validateDraft = (d: DashboardSettings): string | null => {
-    if (!Number.isInteger(d.server.port) || d.server.port < 1 || d.server.port > 65535) {
-      return '本地监听端口必须是 1–65535 之间的整数。';
-    }
-    if (!Number.isInteger(d.server.interval_seconds) || d.server.interval_seconds < 5) {
-      return '同步周期（秒）必须是不小于 5 的整数。';
-    }
-    if (!Number.isFinite(d.logger.rotate_size_mb) || d.logger.rotate_size_mb < 1) {
-      return '日志单文件轮转大小（MB）必须不小于 1。';
-    }
-    if (!Number.isInteger(d.logger.rotate_expire_days) || d.logger.rotate_expire_days < 0) {
-      return '日志轮转保留天数必须是不小于 0 的整数。';
-    }
-    if (
-      !Number.isInteger(d.logger.rotate_backup_compress) ||
-      d.logger.rotate_backup_compress < 0 ||
-      d.logger.rotate_backup_compress > 9
-    ) {
-      return 'Gzip 压缩等级必须是 0–9 之间的整数。';
-    }
-    if (d.telemetry.team_enabled && !d.telemetry.team_url.trim()) {
-      return '启用遥测与家庭组同步时，请填写遥测服务端地址。';
+    if (!androidMode) {
+      if (!Number.isInteger(d.server.port) || d.server.port < 1 || d.server.port > 65535) {
+        return '本地监听端口必须是 1–65535 之间的整数。';
+      }
+      if (!Number.isInteger(d.server.interval_seconds) || d.server.interval_seconds < 5) {
+        return '同步周期（秒）必须是不小于 5 的整数。';
+      }
+      if (!Number.isFinite(d.logger.rotate_size_mb) || d.logger.rotate_size_mb < 1) {
+        return '日志单文件轮转大小（MB）必须不小于 1。';
+      }
+      if (!Number.isInteger(d.logger.rotate_expire_days) || d.logger.rotate_expire_days < 0) {
+        return '日志轮转保留天数必须是不小于 0 的整数。';
+      }
+      if (
+        !Number.isInteger(d.logger.rotate_backup_compress) ||
+        d.logger.rotate_backup_compress < 0 ||
+        d.logger.rotate_backup_compress > 9
+      ) {
+        return 'Gzip 压缩等级必须是 0–9 之间的整数。';
+      }
+      if (d.telemetry.team_enabled && !d.telemetry.team_url.trim()) {
+        return '启用遥测与家庭组同步时，请填写遥测服务端地址。';
+      }
     }
     const upd = d.update ?? DEFAULT_UPDATE_SETTINGS;
     if (!GITHUB_REPO_PATTERN.test(upd.repo.trim())) {
       return 'GitHub 仓库格式必须为 owner/repo（例如 SyYhunfhds/antigravity-token-dashboard-go）。';
     }
-    if (!Number.isInteger(upd.check_interval_minutes) || upd.check_interval_minutes < 15) {
+    if (!androidMode && (!Number.isInteger(upd.check_interval_minutes) || upd.check_interval_minutes < 15)) {
       return '自动检查更新间隔（分钟）必须是不小于 15 的整数。';
     }
     return null;
@@ -286,9 +308,15 @@ export function SettingsTab({
           rotate_backup_compress: Math.trunc(draft.logger.rotate_backup_compress),
         },
         telemetry: {
-          team_enabled: Boolean(draft.telemetry.team_enabled),
+          team_enabled: androidMode ? Boolean(draft.telemetry.team_url.trim()) : Boolean(draft.telemetry.team_enabled),
           team_url: draft.telemetry.team_url.trim(),
           ca_file: draft.telemetry.ca_file.trim(),
+          ...(androidMode
+            ? {
+                ca_pem: (draft.telemetry.ca_pem || '').trim(),
+                default_group: (draft.telemetry.default_group || '').trim(),
+              }
+            : {}),
         },
         update: {
           enabled: Boolean((draft.update ?? DEFAULT_UPDATE_SETTINGS).enabled),
@@ -400,7 +428,8 @@ export function SettingsTab({
 
   return (
     <form onSubmit={handleSave} className="space-y-5">
-      {/* Top Status Banner */}
+      {/* Top Status Banner (Desktop only) */}
+      {!androidMode && (
       <div className="dash-card flex flex-wrap items-center justify-between gap-3 p-4">
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-500/12 text-blue-600 dark:bg-sky-500/15 dark:text-sky-400">
@@ -428,8 +457,9 @@ export function SettingsTab({
           </div>
         </div>
       </div>
+      )}
 
-      {restartRequired && (
+      {!androidMode && restartRequired && (
         <div
           role="alert"
           className="flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/12 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
@@ -488,15 +518,26 @@ export function SettingsTab({
             )}
 
             {updateStatus?.release_url && (
-              <a
-                href={updateStatus.release_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                查看发布页
-              </a>
+              androidMode ? (
+                <button
+                  type="button"
+                  onClick={() => openExternalUrl(updateStatus.release_url)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-blue-700"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  下载 APK / 发布页
+                </button>
+              ) : (
+                <a
+                  href={updateStatus.release_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  查看发布页
+                </a>
+              )
             )}
           </div>
         </div>
@@ -629,7 +670,7 @@ export function SettingsTab({
             />
           </label>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className={`grid grid-cols-1 gap-4 ${androidMode ? '' : 'md:grid-cols-2'}`}>
             <div>
               <label htmlFor="cfg-update-repo" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
                 GitHub 仓库 (owner/repo)
@@ -653,6 +694,7 @@ export function SettingsTab({
               />
             </div>
 
+            {!androidMode && (
             <div>
               <label htmlFor="cfg-update-interval" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
                 自动检查间隔（分钟，≥ 15）
@@ -679,6 +721,7 @@ export function SettingsTab({
                 className={`${inputCls} font-mono-num`}
               />
             </div>
+            )}
           </div>
         </div>
       </section>
@@ -699,7 +742,7 @@ export function SettingsTab({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <div className={`grid grid-cols-1 gap-5 ${androidMode ? '' : 'lg:grid-cols-2'}`}>
           {/* Import Sub-section */}
           <div className="space-y-3">
             <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -738,7 +781,8 @@ export function SettingsTab({
             </div>
           </div>
 
-          {/* Export Sub-section */}
+          {/* Export Sub-section (Desktop only) */}
+          {!androidMode && (
           <div className="flex flex-col justify-between space-y-3 border-t border-[var(--border-hairline)] pt-4 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-5">
             <div className="space-y-2.5">
               <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -795,6 +839,7 @@ export function SettingsTab({
               <span>连接串包含服务端地址与 CA 公钥，请勿公开分享到公网。</span>
             </div>
           </div>
+          )}
         </div>
 
         {(bundleError || bundleSuccess) && (
@@ -816,7 +861,8 @@ export function SettingsTab({
         )}
       </section>
 
-      {/* Section 1: Logger Settings (glog) */}
+      {/* Section 1: Logger Settings (glog — Desktop only) */}
+      {!androidMode && (
       <section className="dash-card p-5">
         <div className="mb-4 flex items-center gap-2.5 border-b border-[var(--border-hairline)] pb-3">
           <ScrollText className="h-4 w-4 text-blue-600 dark:text-sky-400" />
@@ -915,20 +961,26 @@ export function SettingsTab({
           </div>
         </div>
       </section>
+      )}
 
       {/* Section 2: Telemetry & Family Sync */}
       <section className="dash-card p-5">
         <div className="mb-4 flex items-center gap-2.5 border-b border-[var(--border-hairline)] pb-3">
           <Globe className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
           <div>
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">遥测与家庭组服务</h2>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+              {androidMode ? '家庭组服务端配置（只读）' : '遥测与家庭组服务'}
+            </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              配置多设备家庭组用量同步服务端及 TLS 自定义 CA 证书。
+              {androidMode
+                ? '配置只读拉取的服务端地址、自定义 CA 证书 PEM 与默认家庭组，仅发送 GET 请求。'
+                : '配置多设备家庭组用量同步服务端及 TLS 自定义 CA 证书。'}
             </p>
           </div>
         </div>
 
         <div className="space-y-4">
+          {!androidMode && (
           <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subdock)] px-4 py-3">
             <div>
               <div className="text-sm font-semibold text-slate-900 dark:text-white">启用家庭组 / 遥测同步</div>
@@ -949,7 +1001,91 @@ export function SettingsTab({
               className="h-4 w-4 shrink-0 accent-blue-600"
             />
           </label>
+          )}
 
+          {androidMode ? (
+            <div className="space-y-4">
+              <div>
+                <label htmlFor="cfg-team-url" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                  遥测服务端地址
+                </label>
+                <input
+                  id="cfg-team-url"
+                  type="text"
+                  value={draft.telemetry.team_url}
+                  onChange={(e) =>
+                    setDraft((prev) =>
+                      prev
+                        ? { ...prev, telemetry: { ...prev.telemetry, team_url: e.target.value } }
+                        : prev,
+                    )
+                  }
+                  placeholder="https://your-team-server.example.com:8443"
+                  className={`${inputCls} font-mono-num`}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cfg-default-group" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                  默认家庭组 ID（可选，留空使用服务端默认组）
+                </label>
+                <input
+                  id="cfg-default-group"
+                  type="text"
+                  value={draft.telemetry.default_group || ''}
+                  onChange={(e) =>
+                    setDraft((prev) =>
+                      prev
+                        ? { ...prev, telemetry: { ...prev.telemetry, default_group: e.target.value } }
+                        : prev,
+                    )
+                  }
+                  placeholder="例如 family-1（留空自动）"
+                  className={`${inputCls} font-mono-num`}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cfg-ca-pem" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                  自定义 CA 证书 PEM（可选，留空使用系统根证书）
+                </label>
+                <textarea
+                  id="cfg-ca-pem"
+                  rows={4}
+                  value={draft.telemetry.ca_pem || ''}
+                  onChange={(e) =>
+                    setDraft((prev) =>
+                      prev
+                        ? { ...prev, telemetry: { ...prev.telemetry, ca_pem: e.target.value } }
+                        : prev,
+                    )
+                  }
+                  placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+                  className="font-mono-num w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subdock)] px-3.5 py-2.5">
+                <div className="text-xs text-slate-600 dark:text-slate-300">
+                  清除已缓存的家庭组历史快照与增量游标
+                </div>
+                <button
+                  type="button"
+                  disabled={clearingCache}
+                  onClick={() => void handleClearAndroidCache()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {clearingCache ? '清除中…' : '清除本地缓存'}
+                </button>
+              </div>
+              {cacheNotice && (
+                <p role="status" className="text-xs text-slate-600 dark:text-slate-300">
+                  {cacheNotice}
+                </p>
+              )}
+            </div>
+          ) : (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div>
               <label htmlFor="cfg-team-url" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -991,10 +1127,12 @@ export function SettingsTab({
               />
             </div>
           </div>
+          )}
         </div>
       </section>
 
-      {/* Section 3: Server & Collector Settings */}
+      {/* Section 3: Server & Collector Settings (Desktop only) */}
+      {!androidMode && (
       <section className="dash-card p-5">
         <div className="mb-4 flex items-center gap-2.5 border-b border-[var(--border-hairline)] pb-3">
           <Server className="h-4 w-4 text-purple-600 dark:text-purple-400" />
@@ -1070,6 +1208,7 @@ export function SettingsTab({
           </div>
         </div>
       </section>
+      )}
 
       {/* Feedback & Action Bar */}
       {(saveError || saveSuccess) && (
