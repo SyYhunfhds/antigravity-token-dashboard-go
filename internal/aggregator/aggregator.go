@@ -72,37 +72,9 @@ const (
 )
 
 var (
-	dataPrefGzip  []byte
-	turnsPrefGzip []byte
-	metaPrefGzip  []byte
-	semiSufGzip   []byte
-	openObjGzip   []byte
-	closeObjGzip  []byte
-	commaGzip     []byte
-
 	exportCacheMu sync.Mutex
 	exportCache   = make(map[string]convoCacheItem)
 )
-
-func init() {
-	{
-		dataPrefGzip = mustGzip([]byte(prefixData))
-		turnsPrefGzip = mustGzip([]byte(prefixTurns))
-		metaPrefGzip = mustGzip([]byte(prefixMeta))
-		semiSufGzip = mustGzip([]byte(suffixSemi))
-		openObjGzip = mustGzip([]byte(jsonOpenObj))
-		closeObjGzip = mustGzip([]byte(jsonCloseObj))
-		commaGzip = mustGzip([]byte(jsonComma))
-	}
-}
-
-func mustGzip(raw []byte) []byte {
-	out, err := compressBestSpeed(raw)
-	if err != nil {
-		return nil
-	}
-	return out
-}
 
 // ConvoSummary holds compact typed conversation metrics for data.js and data.json.
 type ConvoSummary struct {
@@ -251,31 +223,55 @@ func gunzipBytes(gz []byte) ([]byte, error) {
 	return io.ReadAll(gr)
 }
 
-func writeChunks(w io.Writer, chunks ...[]byte) error {
-	for _, ch := range chunks {
-		if len(ch) == 0 {
-			continue
-		}
-		if _, err := w.Write(ch); err != nil {
+func writeWrappedGzip(w io.Writer, prefix []byte, bodyGzip []byte, suffix []byte) error {
+	gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	if err != nil {
+		return err
+	}
+	if len(prefix) > 0 {
+		if _, err := gz.Write(prefix); err != nil {
+			_ = gz.Close()
 			return err
 		}
 	}
-	return nil
+	if len(bodyGzip) > 0 {
+		gr, err := gzip.NewReader(bytes.NewReader(bodyGzip))
+		if err != nil {
+			_ = gz.Close()
+			return err
+		}
+		_, copyErr := io.Copy(gz, gr)
+		_ = gr.Close()
+		if copyErr != nil {
+			_ = gz.Close()
+			return copyErr
+		}
+	}
+	if len(suffix) > 0 {
+		if _, err := gz.Write(suffix); err != nil {
+			_ = gz.Close()
+			return err
+		}
+	}
+	return gz.Close()
 }
 
-// WriteDataJSGzip writes RFC 1952 concatenated gzip members for data.js without re-compressing.
+// WriteDataJSGzip writes a single-member gzip stream for data.js.
 func (r *ExportResult) WriteDataJSGzip(w io.Writer) error {
-	return writeChunks(w, dataPrefGzip, r.DataJSONGzip, semiSufGzip)
+	return writeWrappedGzip(w, []byte(prefixData), r.DataJSONGzip, []byte(suffixSemi))
 }
 
-// WriteTurnsJSGzip writes RFC 1952 concatenated gzip members for turns.js without re-compressing.
+// WriteTurnsJSGzip writes a single-member gzip stream for turns.js.
 func (r *ExportResult) WriteTurnsJSGzip(w io.Writer) error {
-	return writeChunks(w, turnsPrefGzip, r.TurnsJSONGzip, r.TurnsSufGzip)
+	var (
+		suf = string(suffixRev1) + r.TurnsRev + string(suffixRev2)
+	)
+	return writeWrappedGzip(w, []byte(prefixTurns), r.TurnsJSONGzip, []byte(suf))
 }
 
-// WriteMetaJSGzip writes RFC 1952 concatenated gzip members for meta.js without re-compressing.
+// WriteMetaJSGzip writes a single-member gzip stream for meta.js.
 func (r *ExportResult) WriteMetaJSGzip(w io.Writer) error {
-	return writeChunks(w, metaPrefGzip, r.MetaJSONGzip, semiSufGzip)
+	return writeWrappedGzip(w, []byte(prefixMeta), r.MetaJSONGzip, []byte(suffixSemi))
 }
 
 // DataJSON decompresses DataJSONGzip on demand for uncompressed clients or --output-dir writes.
@@ -626,33 +622,50 @@ func buildConvoItem(sess SessionInput, cat *catalog.Catalog, usdToGBP float64, s
 	}, nil
 }
 
-func assembleTurnsGzip(items []convoCacheItem) ([]byte, string) {
+func assembleTurnsGzip(items []convoCacheItem) ([]byte, string, error) {
 	var (
-		totalLen = len(openObjGzip) + len(closeObjGzip)
-		revHash  = sha256.New()
+		outBuf  bytes.Buffer
+		revHash = sha256.New()
 	)
-	for i := range items {
-		if i > 0 {
-			totalLen += len(commaGzip)
-		}
-		totalLen += len(items[i].entryGzip)
+	gw, err := gzip.NewWriterLevel(&outBuf, gzip.BestSpeed)
+	if err != nil {
+		return nil, "", err
 	}
-	var (
-		out = make([]byte, 0, totalLen)
-	)
-	out = append(out, openObjGzip...)
+	if _, err := gw.Write([]byte(jsonOpenObj)); err != nil {
+		_ = gw.Close()
+		return nil, "", err
+	}
 	for i := range items {
 		if i > 0 {
-			out = append(out, commaGzip...)
+			if _, err := gw.Write([]byte(jsonComma)); err != nil {
+				_ = gw.Close()
+				return nil, "", err
+			}
 		}
-		out = append(out, items[i].entryGzip...)
+		gr, err := gzip.NewReader(bytes.NewReader(items[i].entryGzip))
+		if err != nil {
+			_ = gw.Close()
+			return nil, "", err
+		}
+		_, copyErr := io.Copy(gw, gr)
+		_ = gr.Close()
+		if copyErr != nil {
+			_ = gw.Close()
+			return nil, "", copyErr
+		}
 		{
 			_, _ = revHash.Write([]byte(items[i].summary.ConvoID))
 			_, _ = revHash.Write(items[i].turnsSHA[:])
 		}
 	}
-	out = append(out, closeObjGzip...)
-	return out, hex.EncodeToString(revHash.Sum(nil))
+	if _, err := gw.Write([]byte(jsonCloseObj)); err != nil {
+		_ = gw.Close()
+		return nil, "", err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, "", err
+	}
+	return outBuf.Bytes(), hex.EncodeToString(revHash.Sum(nil)), nil
 }
 
 // BuildExport aggregates all local and supplemented sessions into pre-compressed dashboard JS/JSON payloads.
@@ -912,7 +925,10 @@ func BuildExport(
 		cacheIncidents = cacheIncidents[:int(maxIncidentsOut)]
 	}
 
-	turnsJSONGzip, turnsRev := assembleTurnsGzip(items)
+	turnsJSONGzip, turnsRev, err := assembleTurnsGzip(items)
+	if err != nil {
+		return nil, nil, err
+	}
 	turnsSufGzip, err := compressBestSpeed([]byte(string(suffixRev1) + turnsRev + string(suffixRev2)))
 	if err != nil {
 		return nil, nil, err

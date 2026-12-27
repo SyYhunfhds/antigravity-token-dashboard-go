@@ -102,6 +102,10 @@ export function WorkspaceUsageTrend({
     };
   }, [visibleBuckets, visibleGroups, metric]);
 
+  useEffect(() => {
+    chartRef.current?.update('none');
+  }, [visibleBuckets, visibleGroups, metric]);
+
   const options: ChartOptions<'line'> = useMemo(
     () => ({
       responsive: true,
@@ -153,7 +157,7 @@ export function WorkspaceUsageTrend({
         },
       },
     }),
-    [colors, metric, currency, gbpRate, isZoomed],
+    [colors, visibleBuckets, metric, currency, gbpRate, isZoomed],
   );
 
   return (

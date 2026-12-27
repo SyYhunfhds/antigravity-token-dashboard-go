@@ -219,11 +219,28 @@ func (c *Catalog) upsertModelLocked(mid string, merged map[string]any) {
 		info.Rates = r
 	}
 	if co, ok := merged["changes_on"].(map[string]any); ok {
+		normCO := make(map[string]any, len(co))
 		for dateStr, rv := range co {
 			if r := parseRates(rv); r != nil {
 				info.ChangesOn[dateStr] = *r
+				normEntry := map[string]any{
+					"prompt_uncached":  r.PromptUncached,
+					"prompt_cached":    r.PromptCached,
+					"candidate_output": r.CandidateOutput,
+				}
+				if rm, ok := rv.(map[string]any); ok {
+					for k, v := range rm {
+						if _, exists := normEntry[k]; !exists {
+							normEntry[k] = v
+						}
+					}
+				}
+				normCO[dateStr] = normEntry
+			} else {
+				normCO[dateStr] = rv
 			}
 		}
+		merged["changes_on"] = normCO
 	}
 	if aliases, ok := merged["wire_aliases"].([]any); ok {
 		for _, a := range aliases {

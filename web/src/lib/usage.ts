@@ -214,6 +214,21 @@ export function ratesOn(entry: PricingModel, timestamp: string | number | undefi
       }
     }
   }
+  if (!rates) return undefined;
+  const raw = rates as RateTable & { input?: number; cache_read?: number; output?: number };
+  if (
+    raw.prompt_uncached == null &&
+    raw.prompt_cached == null &&
+    raw.candidate_output == null &&
+    (raw.input != null || raw.cache_read != null || raw.output != null)
+  ) {
+    return {
+      ...raw,
+      prompt_uncached: raw.input,
+      prompt_cached: raw.cache_read,
+      candidate_output: raw.output,
+    };
+  }
   return rates;
 }
 
