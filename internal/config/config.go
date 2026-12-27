@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -33,16 +34,38 @@ type LoggerSettings struct {
 	RotateBackupCompress int    `yaml:"rotate_backup_compress" json:"rotate_backup_compress" default:"9"`
 }
 
+type UpdateLimit int
+
+const (
+	MinUpdateIntervalMinutes UpdateLimit = 15
+)
+
+type RepoRule string
+
+const (
+	RepoPattern RepoRule = `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`
+)
+
+var repoRegexp = regexp.MustCompile(string(RepoPattern))
+
 type TelemetrySettings struct {
 	TeamEnabled bool   `yaml:"team_enabled" json:"team_enabled" default:"false"`
 	TeamURL     string `yaml:"team_url" json:"team_url" default:""`
 	CAFile      string `yaml:"ca_file" json:"ca_file" default:""`
 }
 
+type UpdateSettings struct {
+	Enabled              bool   `yaml:"enabled" json:"enabled" default:"true"`
+	Repo                 string `yaml:"repo" json:"repo" default:"SyYhunfhds/antigravity-token-dashboard-go"`
+	CheckIntervalMinutes int    `yaml:"check_interval_minutes" json:"check_interval_minutes" default:"360"`
+	APIBase              string `yaml:"api_base" json:"api_base" default:"https://api.github.com"`
+}
+
 type DashboardSettings struct {
 	Server    ServerSettings    `yaml:"server" json:"server"`
 	Logger    LoggerSettings    `yaml:"logger" json:"logger"`
 	Telemetry TelemetrySettings `yaml:"telemetry" json:"telemetry"`
+	Update    UpdateSettings    `yaml:"update" json:"update"`
 }
 
 // DefaultSettings populates a fresh DashboardSettings via creasty/defaults,
@@ -88,6 +111,7 @@ func LoadFromGCfg(ctx context.Context) (DashboardSettings, string, bool) {
 				Server    yaml.Node `yaml:"server"`
 				Logger    yaml.Node `yaml:"logger"`
 				Telemetry yaml.Node `yaml:"telemetry"`
+				Update    yaml.Node `yaml:"update"`
 			}
 			if yaml.Unmarshal(raw, &doc) == nil {
 				if doc.Dashboard.Kind == yaml.MappingNode {
@@ -101,6 +125,9 @@ func LoadFromGCfg(ctx context.Context) (DashboardSettings, string, bool) {
 					}
 					if doc.Telemetry.Kind == yaml.MappingNode {
 						_ = doc.Telemetry.Decode(&settings.Telemetry)
+					}
+					if doc.Update.Kind == yaml.MappingNode {
+						_ = doc.Update.Decode(&settings.Update)
 					}
 				}
 			}
@@ -265,16 +292,39 @@ func (m *Manager) Validate(s DashboardSettings) error {
 			return fmt.Errorf("telemetry.ca_file 无法读取：%v", err)
 		}
 	}
+	var (
+		repo    = strings.TrimSpace(s.Update.Repo)
+		apiBase = strings.TrimSpace(s.Update.APIBase)
+	)
+	if !repoRegexp.MatchString(repo) {
+		return fmt.Errorf("update.repo 必须符合 owner/repo 格式")
+	}
+	if s.Update.CheckIntervalMinutes < int(MinUpdateIntervalMinutes) {
+		return fmt.Errorf("update.check_interval_minutes 不能小于 %d 分钟", int(MinUpdateIntervalMinutes))
+	}
+	if apiBase != "" {
+		u, err := url.Parse(apiBase)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("update.api_base 必须是有效的 http:// 或 https:// 地址")
+		}
+	}
 	return nil
 }
 
 // Save atomically persists DashboardSettings under the top-level `dashboard:` YAML key,
 // preserving any unrelated top-level keys already present in the config file.
 func (m *Manager) Save(s DashboardSettings) error {
-	s.Server.AntigravityDir = strings.TrimSpace(s.Server.AntigravityDir)
-	s.Logger.Path = strings.TrimSpace(s.Logger.Path)
-	s.Telemetry.TeamURL = strings.TrimRight(strings.TrimSpace(s.Telemetry.TeamURL), "/")
-	s.Telemetry.CAFile = strings.TrimSpace(s.Telemetry.CAFile)
+	{
+		s.Server.AntigravityDir = strings.TrimSpace(s.Server.AntigravityDir)
+		s.Logger.Path = strings.TrimSpace(s.Logger.Path)
+		s.Telemetry.TeamURL = strings.TrimRight(strings.TrimSpace(s.Telemetry.TeamURL), "/")
+		s.Telemetry.CAFile = strings.TrimSpace(s.Telemetry.CAFile)
+		s.Update.Repo = strings.TrimSpace(s.Update.Repo)
+		s.Update.APIBase = strings.TrimRight(strings.TrimSpace(s.Update.APIBase), "/")
+	}
+	if s.Update.APIBase == "" {
+		s.Update.APIBase = m.defaults.Update.APIBase
+	}
 
 	if err := m.Validate(s); err != nil {
 		return err

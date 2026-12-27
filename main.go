@@ -25,6 +25,7 @@ import (
 	"antigravity-token-dashboard-go/internal/sysutil"
 	"antigravity-token-dashboard-go/internal/team"
 	"antigravity-token-dashboard-go/internal/tray"
+	"antigravity-token-dashboard-go/internal/updater"
 	"github.com/gogf/gf/v2/os/glog"
 	"github.com/samber/do/v2"
 )
@@ -125,6 +126,7 @@ func main() {
 		team.Package,
 		sysutil.Package,
 		syncer.Package,
+		updater.Package,
 		dashboard.Package,
 		server.Package,
 		tray.Package,
@@ -174,6 +176,12 @@ func main() {
 		log.Fatalf(ctx, "初始化系统托盘失败：%v", err)
 	}
 
+	upd, err := do.Invoke[*updater.Updater](injector)
+	if err != nil {
+		log.Fatalf(ctx, "初始化自动更新器失败：%v", err)
+	}
+	upd.CleanupOld()
+
 	var stopOnce sync.Once
 	shutdown := func() {
 		stopOnce.Do(func() {
@@ -183,8 +191,16 @@ func main() {
 		})
 	}
 	cfg.OnStop = shutdown
+	upd.SetRestartHook(func(exePath string, args []string) {
+		_ = srv.Shutdown()
+		if spawnErr := updater.SpawnReplacement(exePath, args); spawnErr != nil {
+			log.Errorf(ctx, "启动新版本进程失败：%v", spawnErr)
+		}
+		shutdown()
+	})
 
 	go sched.StartLoop(ctx)
+	go upd.StartLoop(ctx)
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/index.html", cfg.Port)
 	log.Infof(ctx, "GoFrame 看板地址：%s（每 %.0f 秒同步，配置文件存在=%v）",

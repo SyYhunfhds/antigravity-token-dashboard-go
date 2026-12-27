@@ -17,6 +17,7 @@ import (
 	"antigravity-token-dashboard-go/internal/syncer"
 	"antigravity-token-dashboard-go/internal/sysutil"
 	"antigravity-token-dashboard-go/internal/team"
+	"antigravity-token-dashboard-go/internal/updater"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/os/glog"
 	"github.com/samber/do/v2"
@@ -29,6 +30,7 @@ type ControllerV1 struct {
 	sched     *syncer.Scheduler
 	teamCli   *team.Client
 	autostart *sysutil.AutostartManager
+	upd       *updater.Updater
 	themePath string
 	stopOnce  sync.Once
 }
@@ -63,6 +65,10 @@ func NewV1WithInjector(i do.Injector) (*ControllerV1, error) {
 	if err != nil {
 		return nil, err
 	}
+	upd, err := do.Invoke[*updater.Updater](i)
+	if err != nil {
+		return nil, err
+	}
 	return &ControllerV1{
 		cfg:       cfg,
 		cfgMgr:    cfgMgr,
@@ -70,6 +76,7 @@ func NewV1WithInjector(i do.Injector) (*ControllerV1, error) {
 		sched:     sched,
 		teamCli:   teamCli,
 		autostart: autostart,
+		upd:       upd,
 		themePath: filepath.Join(cfg.StateDir, "theme.txt"),
 	}, nil
 }

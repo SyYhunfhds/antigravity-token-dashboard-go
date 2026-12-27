@@ -7,13 +7,14 @@ import (
 
 	"antigravity-token-dashboard-go/internal/config"
 	"antigravity-token-dashboard-go/internal/syncer"
+	"antigravity-token-dashboard-go/internal/updater"
 	"github.com/gogf/gf/v2/os/glog"
 )
 
 // Tray is a headless no-op implementation on non-Windows platforms.
 type Tray struct{}
 
-func New(cfg *config.AppConfig, log *glog.Logger, sched *syncer.Scheduler) *Tray {
+func New(cfg *config.AppConfig, log *glog.Logger, sched *syncer.Scheduler, upd *updater.Updater) *Tray {
 	return &Tray{}
 }
 

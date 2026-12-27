@@ -12,14 +12,27 @@ const (
 	FlagFalse FlagText = "false"
 )
 
+type VersionText string
+
+const (
+	DevVersion VersionText = "dev"
+)
+
 // Compile-time override hooks populated exclusively via `-ldflags -X`.
 // Always empty in open-source builds; never hardcode private URLs or certificates here.
 var (
+	AppVersion       = string(DevVersion)
 	BuiltTeamURL     = ""
 	BuiltTeamEnabled = ""
 	BuiltCABase64    = ""
 	BuiltTeamGroup   = ""
 )
+
+// HasBakedPrivateConfig reports whether private team settings were baked at compile time.
+// Never exposes the underlying values.
+func HasBakedPrivateConfig() bool {
+	return strings.TrimSpace(BuiltTeamURL) != "" || strings.TrimSpace(BuiltCABase64) != ""
+}
 
 // BuiltCAPEM decodes the optional compile-time base64 CA certificate PEM.
 func BuiltCAPEM() ([]byte, bool) {

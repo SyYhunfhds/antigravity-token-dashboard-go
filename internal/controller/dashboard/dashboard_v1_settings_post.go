@@ -15,20 +15,29 @@ func (c *ControllerV1) SettingsPost(ctx context.Context, req *v1.SettingsPostReq
 		return nil, nil
 	}
 
+	var (
+		cur     = c.cfgMgr.Settings()
+		nextUpd = cur.Update
+	)
+	if req.Update != nil {
+		nextUpd = *req.Update
+		if nextUpd.APIBase == "" {
+			nextUpd.APIBase = cur.Update.APIBase
+		}
+	}
 	next := config.DashboardSettings{
 		Server:    req.Server,
 		Logger:    req.Logger,
 		Telemetry: req.Telemetry,
+		Update:    nextUpd,
 	}
 	if err := c.cfgMgr.Save(next); err != nil {
-		c.writeJSON(ctx, http.StatusBadRequest, map[string]any{
-			"error": err.Error(),
-		})
+		c.writeJSON(ctx, http.StatusBadRequest, errRes{Error: err.Error()})
 		return nil, nil
 	}
 
 	saved := c.cfgMgr.Settings()
-	reloaded := make([]string, 0, 3)
+	reloaded := make([]string, 0, 4)
 
 	if err := logger.ApplySettings(c.log, saved.Logger); err != nil {
 		c.log.Warningf(ctx, "热重载日志配置失败：%v", err)
@@ -47,6 +56,11 @@ func (c *ControllerV1) SettingsPost(ctx context.Context, req *v1.SettingsPostReq
 			saved.Server.AntigravityDir,
 		)
 		reloaded = append(reloaded, "scheduler")
+	}
+
+	if c.upd != nil {
+		c.upd.Reconfigure(saved.Update)
+		reloaded = append(reloaded, "updater")
 	}
 
 	c.log.Infof(ctx, "配置已保存至 %s（热重载模块：%v，需要重启：%v）",

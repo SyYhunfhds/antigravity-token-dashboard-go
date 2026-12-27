@@ -69,8 +69,9 @@ jobs:
 
       - name: Cross-compile Windows & Linux via gf build
         run: |
-          gf build --system windows --arch amd64,386 --extra '-trimpath -ldflags="-s -w -H=windowsgui"'
-          gf build --system linux --arch amd64,386 --extra '-trimpath -ldflags="-s -w"'
+          TAG="${GITHUB_REF_NAME:-dev}"
+          gf build --system windows --arch amd64,386 --extra "-trimpath -ldflags=\"-s -w -H=windowsgui -X antigravity-token-dashboard-go/internal/config.AppVersion=${TAG}\""
+          gf build --system linux --arch amd64,386 --extra "-trimpath -ldflags=\"-s -w -X antigravity-token-dashboard-go/internal/config.AppVersion=${TAG}\""
 
       - name: Package Windows & Linux archives
         shell: bash
@@ -146,9 +147,10 @@ jobs:
 
       - name: Build macOS arm64 & amd64 via gf build (CGO_ENABLED=1)
         run: |
-          CGO_ENABLED=1 gf build --system darwin --arch arm64 --cgo=true --extra '-trimpath -ldflags="-s -w"'
+          TAG="${GITHUB_REF_NAME:-dev}"
+          CGO_ENABLED=1 gf build --system darwin --arch arm64 --cgo=true --extra "-trimpath -ldflags=\"-s -w -X antigravity-token-dashboard-go/internal/config.AppVersion=${TAG}\""
           CC="clang -arch x86_64" CGO_ENABLED=1 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" \
-            gf build --system darwin --arch amd64 --cgo=true --extra '-trimpath -ldflags="-s -w"'
+            gf build --system darwin --arch amd64 --cgo=true --extra "-trimpath -ldflags=\"-s -w -X antigravity-token-dashboard-go/internal/config.AppVersion=${TAG}\""
 
       - name: Package macOS archives
         shell: bash

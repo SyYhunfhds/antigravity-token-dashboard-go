@@ -65,19 +65,49 @@ type UpdateGetReq struct {
 }
 
 type UpdateGetRes struct {
-	Available bool   `json:"available"`
-	Current   int    `json:"current"`
-	Instance  string `json:"instance"`
-	Request   any    `json:"request"`
-	Phase     string `json:"phase"`
-	Message   string `json:"message"`
+	CurrentVersion      string `json:"current_version"`
+	LatestVersion       string `json:"latest_version"`
+	HasUpdate           bool   `json:"has_update"`
+	IsDev               bool   `json:"is_dev"`
+	CanSelfUpdate       bool   `json:"can_self_update"`
+	BakedPrivateWarning bool   `json:"baked_private_warning"`
+	ReleaseURL          string `json:"release_url"`
+	ReleaseNotes        string `json:"release_notes"`
+	PublishedAt         string `json:"published_at"`
+	AssetName           string `json:"asset_name"`
+	AssetSize           int64  `json:"asset_size"`
+	State               string `json:"state"`
+	Progress            int    `json:"progress"`
+	Error               string `json:"error"`
+	CheckedAt           string `json:"checked_at"`
+	UpdateEnabled       bool   `json:"update_enabled"`
+	UpdateRepo          string `json:"update_repo"`
 }
 
 type UpdatePostReq struct {
-	g.Meta `path:"/update" method:"post" tags:"Dashboard" summary:"Apply update (unsupported in GoFrame binary)"`
+	g.Meta `path:"/update" method:"post" tags:"Dashboard" summary:"Check or apply GitHub Releases update"`
+	Action string `json:"action"`
 }
 
-type UpdatePostRes struct{}
+type UpdatePostRes struct {
+	CurrentVersion      string `json:"current_version"`
+	LatestVersion       string `json:"latest_version"`
+	HasUpdate           bool   `json:"has_update"`
+	IsDev               bool   `json:"is_dev"`
+	CanSelfUpdate       bool   `json:"can_self_update"`
+	BakedPrivateWarning bool   `json:"baked_private_warning"`
+	ReleaseURL          string `json:"release_url"`
+	ReleaseNotes        string `json:"release_notes"`
+	PublishedAt         string `json:"published_at"`
+	AssetName           string `json:"asset_name"`
+	AssetSize           int64  `json:"asset_size"`
+	State               string `json:"state"`
+	Progress            int    `json:"progress"`
+	Error               string `json:"error"`
+	CheckedAt           string `json:"checked_at"`
+	UpdateEnabled       bool   `json:"update_enabled"`
+	UpdateRepo          string `json:"update_repo"`
+}
 
 type GroupItem struct {
 	ID   string `json:"id"`
@@ -143,6 +173,7 @@ type SettingsPostReq struct {
 	Server    config.ServerSettings    `json:"server"`
 	Logger    config.LoggerSettings    `json:"logger"`
 	Telemetry config.TelemetrySettings `json:"telemetry"`
+	Update    *config.UpdateSettings   `json:"update,omitempty"`
 }
 
 type SettingsPostRes struct {

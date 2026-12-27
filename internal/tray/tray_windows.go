@@ -14,6 +14,7 @@ import (
 	"antigravity-token-dashboard-go/assets"
 	"antigravity-token-dashboard-go/internal/config"
 	"antigravity-token-dashboard-go/internal/syncer"
+	"antigravity-token-dashboard-go/internal/updater"
 	"fyne.io/systray"
 	"github.com/gogf/gf/v2/os/glog"
 )
@@ -42,14 +43,16 @@ type Tray struct {
 	cfg      *config.AppConfig
 	log      *glog.Logger
 	sched    *syncer.Scheduler
+	upd      *updater.Updater
 	quitOnce sync.Once
 }
 
-func New(cfg *config.AppConfig, log *glog.Logger, sched *syncer.Scheduler) *Tray {
+func New(cfg *config.AppConfig, log *glog.Logger, sched *syncer.Scheduler, upd *updater.Updater) *Tray {
 	return &Tray{
 		cfg:   cfg,
 		log:   log,
 		sched: sched,
+		upd:   upd,
 	}
 }
 
@@ -76,6 +79,7 @@ func (t *Tray) Run(ctx context.Context, onQuit func()) {
 		mOpen := systray.AddMenuItem("打开 Web 页面", "在默认浏览器中打开看板")
 		mSettings := systray.AddMenuItem("设置", "打开看板 YAML 配置页面")
 		mSync := systray.AddMenuItem("立即同步", "立即采集本地 Antigravity 会话数据")
+		mUpdate := systray.AddMenuItem("检查更新", "检查 GitHub Releases 新版本")
 		systray.AddSeparator()
 		mQuit := systray.AddMenuItem("退出", "停止后台服务并退出")
 
@@ -97,6 +101,14 @@ func (t *Tray) Run(ctx context.Context, onQuit func()) {
 				case <-mSync.ClickedCh:
 					t.sched.Request(true)
 					t.log.Info(ctx, "已通过托盘菜单触发手动同步")
+				case <-mUpdate.ClickedCh:
+					if t.upd != nil {
+						go func() {
+							_ = t.upd.Check(ctx)
+						}()
+					}
+					openWindowsURL(settingsURL)
+					t.log.Info(ctx, "已通过托盘菜单触发检查更新")
 				case <-mQuit.ClickedCh:
 					if onQuit != nil {
 						onQuit()

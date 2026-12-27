@@ -14,3 +14,8 @@ dashboard:
     team_enabled: false                                    # 是否启用家庭组 / 遥测 HTTPS 同步（开源默认关闭）
     team_url: "https://your-team-server.example.com:8443"  # 自建遥测服务端地址
     ca_file: "./certs/team_usage_ca.pem"                   # 可选自定义自签 CA 证书路径，留空使用系统根证书
+  update:
+    enabled: true                                          # 是否开启 GitHub Releases 自动检查更新
+    repo: "SyYhunfhds/antigravity-token-dashboard-go"      # GitHub 仓库（owner/repo）
+    check_interval_minutes: 360                            # 自动检查周期（分钟，最小 15）
+    api_base: "https://api.github.com"                     # GitHub API 基地址
