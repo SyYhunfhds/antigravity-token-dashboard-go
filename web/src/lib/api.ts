@@ -26,6 +26,7 @@ declare global {
 
 export function isLocalLiveHost(): boolean {
   if (typeof window === 'undefined') return false;
+  if (isAndroidApp()) return false;
   const host = window.location.hostname;
   const isLoopback = host === '127.0.0.1' || host === 'localhost';
   const params = new URLSearchParams(window.location.search);
@@ -192,6 +193,7 @@ export async function postTeamUsage(patch: {
 }
 
 export async function getAutostart(): Promise<AutostartState | null> {
+  if (isAndroidApp()) return null;
   try {
     const res = await fetch('/__dashboard/autostart', {
       method: 'GET',

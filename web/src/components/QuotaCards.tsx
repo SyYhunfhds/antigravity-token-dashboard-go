@@ -2,6 +2,7 @@ import { Clock, RotateCcw } from 'lucide-react';
 import type { CurrencyMode, OverviewScope, QuotaTrack, QuotasData, TeamUsagePayload } from '../types/telemetry';
 import { formatCompactNumber, formatMoneyFixed, formatShortStamp } from '../lib/format';
 import { USAGE_WEEK_MS } from '../lib/usage';
+import { isAndroidApp } from '../lib/androidBridge';
 
 interface QuotaCardsProps {
   quotas?: QuotasData;
@@ -169,18 +170,18 @@ function SingleQuotaCard({
   return (
     <div className="dash-card flex flex-col gap-3 p-5 shadow-xs">
       {/* Header */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-bold tracking-wider uppercase text-slate-700 dark:text-slate-200">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+        <div className="flex min-w-0 items-center gap-2 text-xs font-bold tracking-wider uppercase text-slate-700 dark:text-slate-200">
           <img src={`./assets/logos/${logo}.svg`} width={18} height={18} alt="" className="shrink-0" />
-          <span>{heading}</span>
-          <span className="font-normal normal-case tracking-normal text-slate-400 dark:text-slate-500">
+          <span className="whitespace-nowrap">{heading}</span>
+          <span className="truncate font-normal normal-case tracking-normal text-slate-400 dark:text-slate-500">
             · {headingMeta}
           </span>
         </div>
         {statusBadge && (
           <span
             title={statusBadge.title}
-            className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${statusBadge.toneClass}`}
+            className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ${statusBadge.toneClass}`}
           >
             {statusBadge.text}
           </span>
@@ -363,11 +364,12 @@ export function QuotaCards({
     geminiQuota = empty;
     claudeQuota = empty;
     headingMeta = '全部';
-  } else if (scope === 'family' && isPeeking) {
-    const groupName = teamUsage?.groups?.find((g) => g.id === activeGroup)?.name || activeGroup;
+  } else if (scope === 'family' && (isPeeking || isAndroidApp())) {
+    const targetGroup = activeGroup || teamUsage?.group || '';
+    const groupName = teamUsage?.groups?.find((g) => g.id === targetGroup)?.name || targetGroup;
     headingMeta = groupName ? `${groupName} · 本周期` : '本周期';
-    geminiQuota = buildPeekQuota(baseGemini, 'gemini_weekly', teamUsage, activeGroup, now);
-    claudeQuota = buildPeekQuota(baseClaude, 'claude_weekly', teamUsage, activeGroup, now);
+    geminiQuota = buildPeekQuota(baseGemini, 'gemini_weekly', teamUsage, targetGroup, now);
+    claudeQuota = buildPeekQuota(baseClaude, 'claude_weekly', teamUsage, targetGroup, now);
   }
 
   return (

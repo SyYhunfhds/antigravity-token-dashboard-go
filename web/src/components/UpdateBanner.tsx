@@ -91,7 +91,7 @@ export function UpdateBanner({
           : 'border-blue-500/35 bg-blue-500/8 dark:border-sky-500/35 dark:bg-sky-500/10'
       }`}
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-3">
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <div
             className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
@@ -117,7 +117,7 @@ export function UpdateBanner({
                   : `软件更新 (${status.current_version})`}
               </span>
               {sizeText && (
-                <span className="font-mono-num rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                <span className="font-mono-num whitespace-nowrap rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                   {sizeText}
                 </span>
               )}
@@ -188,7 +188,7 @@ export function UpdateBanner({
         </div>
 
         {/* Action Buttons */}
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 sm:justify-start">
           {hasNotes && (
             <button
               type="button"

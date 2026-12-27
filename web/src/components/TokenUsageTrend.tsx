@@ -184,7 +184,16 @@ export function TokenUsageTrend({
       scales: {
         x: {
           grid: { color: colors.grid },
-          ticks: { color: colors.text, font: { size: 10 }, maxRotation: 0, autoSkipPadding: 14 },
+          ticks: {
+            color: colors.text,
+            font: { size: 10 },
+            maxRotation: 0,
+            autoSkipPadding: 20,
+            callback(_val, idx) {
+              const raw = visibleData[idx]?.date ?? '';
+              return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(raw) ? raw.slice(5) : raw;
+            },
+          },
         },
         y: {
           min: 0,
