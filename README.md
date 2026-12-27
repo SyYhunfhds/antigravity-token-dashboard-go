@@ -1,8 +1,20 @@
-# Antigravity 额度计费扩展看板 (GoFrame v2 + React 单文件版)
+# Antigravity 额度计费扩展看板 — 第三方 Go 客户端 (GoFrame v2 + React 单文件版)
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1_(Source--Available)-orange.svg)](LICENSE)
 
-基于 **GoFrame v2**（`gf build` / `gcfg` / `gdb` / `glog` / `gf gen dao` / `gf gen ctrl`）+ **`samber/do/v2`** + **`creasty/defaults`** + **React 19 + Tailwind CSS v4** + **`//go:embed`** 构建的单文件离线看板。支持 **Windows / macOS / Linux** 六平台，前端 SPA、模型目录与定价配置全部编译进可执行文件，开箱即用，无需安装 Python 或 Node.js。
+基于 **GoFrame v2**（`gf build` / `gcfg` / `gdb` / `glog` / `gf gen dao` / `gf gen ctrl`）+ **`samber/do/v2`** + **`creasty/defaults`** + **React 19 + Tailwind CSS v4** + **`//go:embed`** 构建的**第三方跨平台单文件客户端**。支持 **Windows / macOS / Linux** 六平台，前端 SPA、模型目录与定价配置全部编译进可执行文件，开箱即用，无需安装 Python 或 Node.js。
+
+## 项目定位与兼容性说明
+
+> [!IMPORTANT]
+> 请在使用前确认本项目的定位与兼容边界，避免将其误认为公开原版的直接替代品：
+
+1. **仅提供第三方客户端，不包含服务端实现**：
+   - 本仓库只包含本地遥测采集、本地 Web 看板与系统托盘客户端，**不包含**家庭组遥测汇总与共享配额的远端服务端代码。
+   - 仅查看**个人本机用量**时可完全离线运行；如需使用**家庭组汇总 / 共享额度**功能，需要自行连接对应分支作者维护的家庭组服务端（或自行部署兼容同套 `/v1/usage` 协议的服务端），并在设置页或 `config.yaml` 中填入服务端地址与证书。
+2. **基于衍生分支重写，不保证兼容 GitHub 上最初公开的同名原版**：
+   - 在 GitHub 上可以搜索到最初公开的同名项目 `antigravity-token-dashboard`，但本项目实际重写并对齐的是**另一位维护者在其基础上独立演进的衍生 Fork 分支**（额外扩展了家庭组汇总、多组切换、共享周期额度、订阅倍率等机制）。
+   - 本项目**不保证**能与最初公开的 `antigravity-token-dashboard` 仓库在数据结构、配置或家庭组接口上保持兼容或直接互换；如果你希望使用最初公开原版，请直接前往原版仓库。
 
 ## 快速启动
 
@@ -14,6 +26,7 @@
 - **打开 Web 页面**（打开看板主页）
 - **设置**（直达 Web 设置页 `/index.html#/settings`）
 - **立即同步**（立即触发一次本地数据采集）
+- **检查更新**（通过 GitHub Releases API 匿名检查并支持 SHA-256 校验更新）
 - **退出**（优雅停止 HTTP 服务、同步调度器与托盘进程）
 
 ### macOS（Apple Silicon `arm64` & Intel `amd64`）
@@ -71,8 +84,12 @@ dashboard:
     rotate_backup_compress: 9  # Gzip 压缩级别 (0-9)
   telemetry:
     team_enabled: false                                    # 是否启用家庭组 HTTPS 同步（默认关闭）
-    team_url: "https://your-team-server.example.com:8443"  # 自建家庭组上报与拉取地址
+    team_url: "https://your-team-server.example.com:8443"  # 家庭组上报与拉取地址（需对接兼容服务端）
     ca_file: "./certs/team_usage_ca.pem"                   # 自定义自签 CA PEM 路径，留空使用系统根证书
+  update:
+    enabled: true                                          # 是否启用 GitHub Releases 自动检查更新
+    repo: "SyYhunfhds/antigravity-token-dashboard-go"      # Release 仓库 (owner/repo)
+    check_interval_minutes: 360                            # 自动检查间隔（分钟，最小 15）
 ```
 
 ## 开机自启
@@ -122,4 +139,4 @@ dashboard:
 本项目采用 **[MIT + No Capture License (MITNC-1.1)](LICENSE)**（源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)，SPDX：`LicenseRef-MITNC-1.1`）发布：
 - 除协议第 2 条定义的受限主体（Excluded Parties，例如在公众模型与特权/内部模型间实施不对称研究限制或 VIP 封闭门控的基础模型训练方及其采集/训练管线）外，所有个人与组织均享有与 MIT 协议同等的自由使用、修改、分发与商用权限。
 - 因包含受限主体排除条款，本协议在 OSI 定义下属于 **Source-Available（源码可用）** 协议而非 OSI Open Source 协议。
-- 上游致谢：本地遥测数据结构与协议设计灵感源自 MIT 协议的上游项目 `antigravity-token-dashboard`，本仓库为完全独立重写的 GoFrame v2 + React 单文件实现。
+- 上游致谢：本项目为基于 `antigravity-token-dashboard` 社区衍生分支协议独立重写的 GoFrame v2 + React 第三方单文件客户端，不含远端服务端实现，亦不保证与最初公开的同名上游仓库双向兼容。
