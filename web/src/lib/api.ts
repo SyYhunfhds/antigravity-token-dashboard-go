@@ -10,7 +10,7 @@ import type {
   TelemetryMeta,
   ThemeMode,
   TurnsStore,
-  UpdateState,
+  UpdateStatusPayload,
 } from '../types/telemetry';
 
 declare global {
@@ -203,17 +203,50 @@ export async function postAutostart(enabled: boolean): Promise<AutostartState> {
   return payload || { supported: true, enabled };
 }
 
-export async function getUpdateStatus(): Promise<UpdateState | null> {
+export async function getUpdateStatus(): Promise<UpdateStatusPayload | null> {
   try {
     const res = await fetch('/__dashboard/update', {
       method: 'GET',
       headers: { 'X-Dashboard-Action': 'update' },
+      cache: 'no-store',
     });
     if (!res.ok) return null;
-    return (await res.json()) as UpdateState;
+    return (await res.json()) as UpdateStatusPayload;
   } catch {
     return null;
   }
+}
+
+export async function checkForUpdate(): Promise<UpdateStatusPayload> {
+  const res = await fetch('/__dashboard/update', {
+    method: 'POST',
+    headers: {
+      'X-Dashboard-Action': 'update',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ action: 'check' }),
+  });
+  const payload = (await res.json().catch(() => null)) as (UpdateStatusPayload & { error?: string }) | null;
+  if (!res.ok || !payload) {
+    throw new Error(payload?.error || `HTTP ${res.status}`);
+  }
+  return payload;
+}
+
+export async function applyUpdate(): Promise<UpdateStatusPayload> {
+  const res = await fetch('/__dashboard/update', {
+    method: 'POST',
+    headers: {
+      'X-Dashboard-Action': 'update',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ action: 'apply' }),
+  });
+  const payload = (await res.json().catch(() => null)) as (UpdateStatusPayload & { error?: string }) | null;
+  if (!res.ok || !payload) {
+    throw new Error(payload?.error || `HTTP ${res.status}`);
+  }
+  return payload;
 }
 
 export async function postStopDashboard(): Promise<number> {

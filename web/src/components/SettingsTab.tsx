@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  Download,
+  ExternalLink,
   FileCode2,
   Globe,
   Link2,
@@ -15,8 +20,10 @@ import {
   Share2,
   ShieldCheck,
 } from 'lucide-react';
-import type { DashboardSettings, SettingsResponse } from '../types/telemetry';
+import type { DashboardSettings, SettingsResponse, UpdateSettings, UpdateStatusPayload } from '../types/telemetry';
 import { exportTeamBundle, fetchSettings, importTeamBundle, saveSettings } from '../lib/api';
+import { formatBytes, formatFullTimestamp } from '../lib/format';
+import { isUpdateBusyState, updateStageLabel } from './UpdateBanner';
 
 const AGTEAM_URI_PREFIX = 'agteam://';
 const COPIED_RESET_MS = 3500;
@@ -46,8 +53,21 @@ async function copyTextSafe(text: string): Promise<boolean> {
   }
 }
 
+const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
+  enabled: true,
+  repo: 'SyYhunfhds/antigravity-token-dashboard-go',
+  check_interval_minutes: 360,
+};
+
+const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
 interface SettingsTabProps {
   onSettingsSaved?: (res: SettingsResponse) => void;
+  updateStatus?: UpdateStatusPayload | null;
+  updateChecking?: boolean;
+  updateApplying?: boolean;
+  onCheckUpdate?: () => void;
+  onApplyUpdate?: () => void;
 }
 
 const RELOAD_LABELS: Record<string, string> = {
@@ -55,6 +75,7 @@ const RELOAD_LABELS: Record<string, string> = {
   telemetry: '遥测服务',
   scheduler: '同步调度',
   server: '服务配置',
+  updater: '自动更新',
 };
 
 const COMPRESS_OPTIONS = [
@@ -75,10 +96,18 @@ function cloneSettings(s: DashboardSettings): DashboardSettings {
     server: { ...s.server },
     logger: { ...s.logger },
     telemetry: { ...s.telemetry },
+    update: s.update ? { ...s.update } : { ...DEFAULT_UPDATE_SETTINGS },
   };
 }
 
-export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
+export function SettingsTab({
+  onSettingsSaved,
+  updateStatus,
+  updateChecking = false,
+  updateApplying = false,
+  onCheckUpdate,
+  onApplyUpdate,
+}: SettingsTabProps) {
   const [response, setResponse] = useState<SettingsResponse | null>(null);
   const [draft, setDraft] = useState<DashboardSettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -96,6 +125,7 @@ export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
   const [bundleCopied, setBundleCopied] = useState(false);
   const [bundleError, setBundleError] = useState('');
   const [bundleSuccess, setBundleSuccess] = useState('');
+  const [notesExpanded, setNotesExpanded] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -219,6 +249,13 @@ export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
     if (d.telemetry.team_enabled && !d.telemetry.team_url.trim()) {
       return '启用遥测与家庭组同步时，请填写遥测服务端地址。';
     }
+    const upd = d.update ?? DEFAULT_UPDATE_SETTINGS;
+    if (!GITHUB_REPO_PATTERN.test(upd.repo.trim())) {
+      return 'GitHub 仓库格式必须为 owner/repo（例如 SyYhunfhds/antigravity-token-dashboard-go）。';
+    }
+    if (!Number.isInteger(upd.check_interval_minutes) || upd.check_interval_minutes < 15) {
+      return '自动检查更新间隔（分钟）必须是不小于 15 的整数。';
+    }
     return null;
   };
 
@@ -252,6 +289,13 @@ export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
           team_enabled: Boolean(draft.telemetry.team_enabled),
           team_url: draft.telemetry.team_url.trim(),
           ca_file: draft.telemetry.ca_file.trim(),
+        },
+        update: {
+          enabled: Boolean((draft.update ?? DEFAULT_UPDATE_SETTINGS).enabled),
+          repo: (draft.update ?? DEFAULT_UPDATE_SETTINGS).repo.trim(),
+          check_interval_minutes: Math.trunc(
+            (draft.update ?? DEFAULT_UPDATE_SETTINGS).check_interval_minutes,
+          ),
         },
       };
       const updated = await saveSettings(payload);
@@ -303,6 +347,57 @@ export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
 
   if (!draft || !response) return null;
 
+  const updateDraft = draft.update ?? DEFAULT_UPDATE_SETTINGS;
+  const updateBusy = isUpdateBusyState(updateStatus?.state);
+  const updatePct =
+    updateStatus?.state === 'downloading'
+      ? Math.min(100, Math.max(0, Math.round(updateStatus.progress)))
+      : 100;
+  const updateSizeText = formatBytes(updateStatus?.asset_size);
+
+  const renderUpdateBadge = () => {
+    if (updateChecking || updateStatus?.state === 'checking') {
+      return (
+        <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+          检查中…
+        </span>
+      );
+    }
+    if (updateBusy && updateStatus) {
+      return (
+        <span className="rounded-full bg-blue-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-sky-300">
+          {updateStageLabel(updateStatus.state, updateStatus.progress)}
+        </span>
+      );
+    }
+    if (updateStatus?.state === 'error') {
+      return (
+        <span className="rounded-full bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+          更新失败
+        </span>
+      );
+    }
+    if (updateStatus?.has_update || updateStatus?.state === 'available') {
+      return (
+        <span className="rounded-full bg-blue-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-sky-300">
+          发现新版本
+        </span>
+      );
+    }
+    if (updateStatus?.state === 'up_to_date') {
+      return (
+        <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+          已是最新
+        </span>
+      );
+    }
+    return (
+      <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+        尚未检查
+      </span>
+    );
+  };
+
   return (
     <form onSubmit={handleSave} className="space-y-5">
       {/* Top Status Banner */}
@@ -348,6 +443,245 @@ export function SettingsTab({ onSettingsSaved }: SettingsTabProps) {
           </div>
         </div>
       )}
+
+      {/* Software Update Card (GitHub Releases) */}
+      <section className="dash-card p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] pb-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-500/12 text-blue-600 dark:bg-sky-500/15 dark:text-sky-400">
+              <ArrowUpCircle className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">软件更新（GitHub Releases）</h2>
+                {renderUpdateBadge()}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                仅向 GitHub Releases 发送匿名版本检查请求，支持 SHA-256 校验与一键原地更新。
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onCheckUpdate && (
+              <button
+                type="button"
+                disabled={updateChecking || updateBusy}
+                onClick={onCheckUpdate}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${updateChecking ? 'animate-spin' : ''}`} />
+                {updateChecking ? '检查中…' : '检查更新'}
+              </button>
+            )}
+
+            {updateStatus?.has_update && updateStatus.can_self_update && onApplyUpdate && !updateBusy && (
+              <button
+                type="button"
+                disabled={updateApplying}
+                onClick={onApplyUpdate}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {updateApplying ? '准备更新…' : updateStatus.state === 'error' ? '重试更新' : '立即更新'}
+              </button>
+            )}
+
+            {updateStatus?.release_url && (
+              <a
+                href={updateStatus.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                查看发布页
+              </a>
+            )}
+          </div>
+        </div>
+
+        {/* Version Info Row */}
+        <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subdock)] px-3.5 py-2.5">
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">当前版本</div>
+            <div className="font-mono-num mt-0.5 text-sm font-bold text-slate-900 dark:text-white">
+              {updateStatus?.current_version || '—'}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subdock)] px-3.5 py-2.5">
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">最新版本</div>
+            <div className="mt-0.5 flex flex-wrap items-baseline gap-1.5">
+              <span className="font-mono-num text-sm font-bold text-slate-900 dark:text-white">
+                {updateStatus?.latest_version || '—'}
+              </span>
+              {updateSizeText && (
+                <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+                  ({updateSizeText})
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subdock)] px-3.5 py-2.5">
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">上次检查时间</div>
+            <div className="font-mono-num mt-0.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+              {formatFullTimestamp(updateStatus?.checked_at)}
+            </div>
+          </div>
+        </div>
+
+        {/* Live Progress Bar */}
+        {updateBusy && updateStatus && (
+          <div className="mb-4 space-y-1.5 rounded-xl border border-blue-500/30 bg-blue-500/8 px-4 py-3 dark:border-sky-500/30 dark:bg-sky-500/10">
+            <div className="flex items-center justify-between text-xs font-semibold text-blue-700 dark:text-sky-300">
+              <span>{updateStageLabel(updateStatus.state, updateStatus.progress)}</span>
+              {updateStatus.state === 'downloading' && (
+                <span className="font-mono-num">{updatePct}%</span>
+              )}
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+              <div
+                className={`h-full rounded-full bg-blue-600 transition-all duration-300 dark:bg-sky-400 ${
+                  updateStatus.state !== 'downloading' ? 'animate-pulse' : ''
+                }`}
+                style={{ width: `${updatePct}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Error Alert */}
+        {updateStatus?.state === 'error' && updateStatus.error && (
+          <div
+            role="alert"
+            className="mb-4 flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{updateStatus.error}</span>
+          </div>
+        )}
+
+        {/* Baked Private Warning */}
+        {updateStatus?.baked_private_warning && (
+          <div className="mb-4 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/12 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              当前为内置私服配置的定制版，请先在页面底部点击「保存配置」生成本地配置文件后再执行自动更新，以免更新后丢失私服连接配置。
+            </span>
+          </div>
+        )}
+
+        {/* Dev Build Notice */}
+        {updateStatus?.is_dev && (
+          <div className="mb-4 rounded-xl border border-slate-300/60 bg-slate-100/80 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+            当前为开发构建 (dev)，不支持自动替换程序，请前往发布页手动下载正式版本。
+          </div>
+        )}
+
+        {/* Expandable Release Notes */}
+        {updateStatus?.release_notes?.trim() && (
+          <div className="mb-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subdock)]">
+            <button
+              type="button"
+              onClick={() => setNotesExpanded((prev) => !prev)}
+              aria-expanded={notesExpanded}
+              className="flex w-full cursor-pointer items-center justify-between px-3.5 py-2 text-xs font-semibold text-slate-700 hover:text-slate-900 dark:text-slate-200 dark:hover:text-white"
+            >
+              <span>更新日志（{updateStatus.latest_version || 'Release Notes'}）</span>
+              {notesExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </button>
+            {notesExpanded && (
+              <div className="max-h-56 overflow-y-auto border-t border-[var(--border-hairline)] px-3.5 py-2.5">
+                <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                  {updateStatus.release_notes}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Editable Update Settings */}
+        <div className="space-y-4">
+          <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subdock)] px-4 py-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">启用自动检查更新</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                开启后将按设定间隔在后台静默检查 GitHub Releases 新版本（仅提示，不自动重启）
+              </div>
+            </div>
+            <input
+              id="cfg-update-enabled"
+              type="checkbox"
+              checked={updateDraft.enabled}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        update: { ...(prev.update ?? DEFAULT_UPDATE_SETTINGS), enabled: e.target.checked },
+                      }
+                    : prev,
+                )
+              }
+              className="h-4 w-4 shrink-0 accent-blue-600"
+            />
+          </label>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div>
+              <label htmlFor="cfg-update-repo" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                GitHub 仓库 (owner/repo)
+              </label>
+              <input
+                id="cfg-update-repo"
+                type="text"
+                value={updateDraft.repo}
+                onChange={(e) =>
+                  setDraft((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          update: { ...(prev.update ?? DEFAULT_UPDATE_SETTINGS), repo: e.target.value },
+                        }
+                      : prev,
+                  )
+                }
+                placeholder="SyYhunfhds/antigravity-token-dashboard-go"
+                className={`${inputCls} font-mono-num`}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="cfg-update-interval" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                自动检查间隔（分钟，≥ 15）
+              </label>
+              <input
+                id="cfg-update-interval"
+                type="number"
+                min={15}
+                step={1}
+                value={updateDraft.check_interval_minutes}
+                onChange={(e) =>
+                  setDraft((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          update: {
+                            ...(prev.update ?? DEFAULT_UPDATE_SETTINGS),
+                            check_interval_minutes: Number(e.target.value),
+                          },
+                        }
+                      : prev,
+                  )
+                }
+                className={`${inputCls} font-mono-num`}
+              />
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Quick Join Card: agteam:// One-Line Import & Export */}
       <section className="dash-card border-blue-500/30 p-5 dark:border-sky-500/30">

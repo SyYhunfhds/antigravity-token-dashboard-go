@@ -309,14 +309,35 @@ export interface AutostartState {
   error?: string;
 }
 
-export interface UpdateState {
-  available?: boolean;
-  instance?: string;
-  current?: number;
-  phase?: string;
-  request?: number | string;
-  message?: string;
-  version?: string;
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'applying'
+  | 'restarting'
+  | 'error';
+
+export interface UpdateStatusPayload {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  is_dev: boolean;
+  can_self_update: boolean;
+  baked_private_warning: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string;
+  asset_name: string;
+  asset_size: number;
+  state: UpdateState;
+  progress: number;
+  error: string;
+  checked_at: string;
+  update_enabled: boolean;
+  update_repo: string;
 }
 
 export interface SyncState {
@@ -406,10 +427,18 @@ export interface TelemetrySettings {
   ca_file: string;
 }
 
+export interface UpdateSettings {
+  enabled: boolean;
+  repo: string;
+  check_interval_minutes: number;
+  api_base?: string;
+}
+
 export interface DashboardSettings {
   server: ServerSettings;
   logger: LoggerSettings;
   telemetry: TelemetrySettings;
+  update?: UpdateSettings;
 }
 
 export interface SettingsResponse {

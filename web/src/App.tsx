@@ -21,10 +21,12 @@ import type {
   TelemetryMeta,
   ThemeMode,
   TurnsStore,
-  UpdateState,
+  UpdateStatusPayload,
   UsageSubTab,
 } from './types/telemetry';
 import {
+  applyUpdate,
+  checkForUpdate,
   fetchMeta,
   fetchTelemetryData,
   fetchTurnsData,
@@ -60,6 +62,7 @@ import { RatesTab } from './components/RatesTab';
 import { SettingsTab } from './components/SettingsTab';
 import { TurnInspectorDrawer } from './components/TurnInspectorDrawer';
 import { TeamProfileModal } from './components/TeamProfileModal';
+import { UpdateBanner, isUpdateBusyState } from './components/UpdateBanner';
 
 const DEFAULT_USAGE_FILTERS: UsageFilterValues = {
   range: 'all',
@@ -79,6 +82,10 @@ const NAV_ITEMS: { id: TabId; domId: string; hash: string; label: string; icon: 
 ];
 
 const VISIBILITY_AUTO_SYNC_THROTTLE_MS = 45_000;
+const UPDATE_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+const UPDATE_BUSY_POLL_MS = 500;
+const RESTART_INITIAL_WAIT_MS = 1500;
+const RESTART_PROBE_INTERVAL_MS = 1000;
 
 function parseRouteFromHash(rawHash: string): { tab: TabId; subTab?: UsageSubTab } | null {
   const slug = rawHash.replace(/^#\/?/, '').split('/')[0].trim().toLowerCase();
@@ -251,7 +258,11 @@ export function App() {
   const [autostartSaving, setAutostartSaving] = useState(false);
   const [autostartStatus, setAutostartStatus] = useState('');
 
-  const [updateInfo, setUpdateInfo] = useState<UpdateState | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateStatusPayload | null>(null);
+  const [updateDismissedVersion, setUpdateDismissedVersion] = useState<string | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateApplying, setUpdateApplying] = useState(false);
+  const [updateAttempted, setUpdateAttempted] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [now, setNow] = useState<number>(() => Date.now());
 
@@ -601,6 +612,52 @@ export function App() {
     return () => clearInterval(timer);
   }, [teamEnabled, stopped, overviewScope, refreshTeamUsage]);
 
+  // Periodic update status refresh (every 10 min while visible)
+  useEffect(() => {
+    if (stopped || !isLocalLiveHost()) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) {
+        void getUpdateStatus().then((st) => st && setUpdateInfo(st));
+      }
+    }, UPDATE_REFRESH_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [stopped]);
+
+  // Fast 500ms polling while downloading / verifying / applying / restarting
+  const updateBusy = isUpdateBusyState(updateInfo?.state);
+  useEffect(() => {
+    if (!updateBusy || !isLocalLiveHost()) return;
+    const timer = setInterval(() => {
+      void getUpdateStatus().then((st) => {
+        if (st) setUpdateInfo(st);
+      });
+    }, UPDATE_BUSY_POLL_MS);
+    return () => clearInterval(timer);
+  }, [updateBusy]);
+
+  // Auto-reload page after process restarts and /__dashboard/sync responds again
+  const isRestarting = updateInfo?.state === 'restarting';
+  useEffect(() => {
+    if (!isRestarting || !isLocalLiveHost()) return;
+    let cancelled = false;
+    let probeTimer: ReturnType<typeof setInterval> | null = null;
+    const startTimer = setTimeout(() => {
+      if (cancelled) return;
+      probeTimer = setInterval(() => {
+        void getSyncStatus().then((st) => {
+          if (!cancelled && st) {
+            window.location.reload();
+          }
+        });
+      }, RESTART_PROBE_INTERVAL_MS);
+    }, RESTART_INITIAL_WAIT_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(startTimer);
+      if (probeTimer) clearInterval(probeTimer);
+    };
+  }, [isRestarting]);
+
   // P2.11: Visibility-based auto-sync cadence
   useEffect(() => {
     if (stopped) return;
@@ -610,6 +667,7 @@ export function App() {
       void loadFullTelemetry();
       if (teamEnabled) void refreshTeamUsage();
       if (isLocalLiveHost()) {
+        void getUpdateStatus().then((st) => st && setUpdateInfo(st));
         const elapsed = Date.now() - lastAutoSyncRef.current;
         if (elapsed >= VISIBILITY_AUTO_SYNC_THROTTLE_MS) {
           lastAutoSyncRef.current = Date.now();
@@ -722,6 +780,51 @@ export function App() {
       setAutostartSaving(false);
     }
   };
+
+  const handleCheckUpdate = useCallback(async () => {
+    if (updateChecking || isUpdateBusyState(updateInfo?.state)) return;
+    setUpdateChecking(true);
+    try {
+      const st = await checkForUpdate();
+      setUpdateInfo(st);
+      if (st.has_update) {
+        setUpdateDismissedVersion(null);
+      }
+    } catch {
+      const fallback = await getUpdateStatus();
+      if (fallback) setUpdateInfo(fallback);
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, [updateChecking, updateInfo?.state]);
+
+  const handleApplyUpdate = useCallback(async () => {
+    if (updateApplying || isUpdateBusyState(updateInfo?.state)) return;
+    setUpdateApplying(true);
+    setUpdateAttempted(true);
+    setUpdateDismissedVersion(null);
+    try {
+      const st = await applyUpdate();
+      setUpdateInfo(st);
+    } catch (err) {
+      const fallback = await getUpdateStatus();
+      if (fallback) {
+        setUpdateInfo(fallback);
+      } else {
+        setUpdateInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                state: 'error',
+                error: err instanceof Error ? err.message : '启动更新失败，请重试',
+              }
+            : prev,
+        );
+      }
+    } finally {
+      setUpdateApplying(false);
+    }
+  }, [updateApplying, updateInfo?.state]);
 
   const handleStopDashboard = async () => {
     if (!window.confirm('停止当前看板的后台同步？已导出的数据会保留。')) return;
@@ -888,6 +991,7 @@ export function App() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
+            const showUpdateDot = item.id === 'settings' && Boolean(updateInfo?.has_update);
             return (
               <button
                 key={item.id}
@@ -903,7 +1007,15 @@ export function App() {
                     : 'font-medium text-slate-600 hover:bg-slate-200/50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100'
                 } ${sidebarExpanded ? '' : 'justify-center px-0'}`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
+                <span className="relative inline-flex shrink-0">
+                  <Icon className="h-4 w-4" />
+                  {showUpdateDot && (
+                    <span
+                      aria-label="有可用更新"
+                      className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-blue-600 ring-2 ring-[var(--surface-subdock)] dark:bg-sky-400"
+                    />
+                  )}
+                </span>
                 {sidebarExpanded && <span className="truncate">{item.label}</span>}
               </button>
             );
@@ -1115,12 +1227,13 @@ export function App() {
                     )}
 
                     {/* Update Status */}
-                    {updateInfo && (updateInfo.message || updateInfo.version || updateInfo.current) && (
+                    {updateInfo && updateInfo.current_version && (
                       <div className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                         <div className="font-semibold">版本与更新状态</div>
-                        <div className="mt-0.5">
-                          {updateInfo.message ||
-                            (updateInfo.version ? `当前版本 ${updateInfo.version}` : `版本 #${updateInfo.current}`)}
+                        <div className="font-mono-num mt-0.5">
+                          {updateInfo.has_update && updateInfo.latest_version
+                            ? `可更新：${updateInfo.current_version} → ${updateInfo.latest_version}`
+                            : `当前版本 ${updateInfo.current_version}`}
                         </div>
                       </div>
                     )}
@@ -1168,6 +1281,16 @@ export function App() {
 
           {/* Active Tab View */}
           <main>
+            <UpdateBanner
+              status={updateInfo}
+              dismissedVersion={updateDismissedVersion}
+              updateAttempted={updateAttempted}
+              applying={updateApplying}
+              onApply={() => void handleApplyUpdate()}
+              onDismiss={(ver) => setUpdateDismissedVersion(ver)}
+              onGoToSettings={() => switchTab('settings')}
+            />
+
             {activeTab === 'overview' && (
               <OverviewTab
                 data={data}
@@ -1220,6 +1343,11 @@ export function App() {
 
             {activeTab === 'settings' && (
               <SettingsTab
+                updateStatus={updateInfo}
+                updateChecking={updateChecking}
+                updateApplying={updateApplying}
+                onCheckUpdate={() => void handleCheckUpdate()}
+                onApplyUpdate={() => void handleApplyUpdate()}
                 onSettingsSaved={(res) => {
                   if (res.settings.telemetry.team_enabled) {
                     setTeamEnabled(true);
@@ -1230,6 +1358,9 @@ export function App() {
                     }, 300);
                   }
                   void loadFullTelemetry();
+                  if (isLocalLiveHost()) {
+                    void getUpdateStatus().then((st) => st && setUpdateInfo(st));
+                  }
                 }}
               />
             )}
@@ -1245,6 +1376,7 @@ export function App() {
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
+          const showUpdateDot = item.id === 'settings' && Boolean(updateInfo?.has_update);
           return (
             <button
               key={item.id}
@@ -1254,7 +1386,15 @@ export function App() {
                 active ? 'text-blue-600 dark:text-sky-400' : 'text-slate-500 dark:text-slate-400'
               }`}
             >
-              <Icon className="h-4 w-4" />
+              <span className="relative inline-flex">
+                <Icon className="h-4 w-4" />
+                {showUpdateDot && (
+                  <span
+                    aria-label="有可用更新"
+                    className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-blue-600 ring-2 ring-[var(--surface-card)] dark:bg-sky-400"
+                  />
+                )}
+              </span>
               <span>{item.label}</span>
             </button>
           );
