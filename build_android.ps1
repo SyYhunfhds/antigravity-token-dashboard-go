@@ -35,8 +35,8 @@ $apksigner = Join-Path $btDir "apksigner.bat"
 
 $javaBin = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME "bin" } else { "" }
 $javac = if ($javaBin -and (Test-Path (Join-Path $javaBin "javac.exe"))) { Join-Path $javaBin "javac.exe" } else { "javac" }
-$jarTool = if ($javaBin -and (Test-Path (Join-Path $javaBin "jar.exe"))) { Join-Path $javaBin "jar.exe" } else { "jar" }
 $keytool = if ($javaBin -and (Test-Path (Join-Path $javaBin "keytool.exe"))) { Join-Path $javaBin "keytool.exe" } else { "keytool" }
+$pythonExe = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { throw "python or python3 is required to repack APK entries." }
 
 # 2. Resolve App Version & Version Code
 if (-not $Version) {
@@ -144,12 +144,41 @@ $joinedClasses = ($classFiles | ForEach-Object { '"' + $_ + '"' }) -join " "
 & cmd /c "`"$d8`" --release --min-api 26 --lib `"$androidJar`" --output `"$dexDir`" $joinedClasses"
 if ($LASTEXITCODE -ne 0) { throw "d8 dexing failed" }
 
-# 8. Pack classes.dex into APK and zipalign
-& $jarTool uf $unsignedApk -C $dexDir classes.dex
-if ($LASTEXITCODE -ne 0) { throw "Packing classes.dex failed" }
+# 8. Repack APK with normalized POSIX paths + uncompressed classes.dex, then zipalign
+$repackedApk = Join-Path $buildDir "repacked.apk"
+$dexFile = Join-Path $dexDir "classes.dex"
+$repackPy = @"
+import sys, zipfile
+
+src_apk, dex_path, dst_apk = sys.argv[1], sys.argv[2], sys.argv[3]
+STORED_EXTS = (".png", ".ico", ".webp")
+
+with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(dst_apk, "w") as zout:
+    for info in zin.infolist():
+        if info.is_dir():
+            continue
+        norm_name = info.filename.replace("\\", "/")
+        if norm_name == "classes.dex" or norm_name == "META-INF/MANIFEST.MF":
+            continue
+        lower = norm_name.lower()
+        comp = zipfile.ZIP_STORED if (
+            info.compress_type == zipfile.ZIP_STORED
+            or norm_name == "resources.arsc"
+            or lower.endswith(STORED_EXTS)
+        ) else zipfile.ZIP_DEFLATED
+        out_info = zipfile.ZipInfo(norm_name, date_time=info.date_time)
+        out_info.compress_type = comp
+        out_info.external_attr = info.external_attr
+        zout.writestr(out_info, zin.read(info.filename), compress_type=comp)
+    zout.write(dex_path, "classes.dex", compress_type=zipfile.ZIP_STORED)
+"@
+$repackScript = Join-Path $buildDir "repack_apk.py"
+[System.IO.File]::WriteAllText($repackScript, $repackPy, [System.Text.UTF8Encoding]::new($false))
+& $pythonExe $repackScript $unsignedApk $dexFile $repackedApk
+if ($LASTEXITCODE -ne 0) { throw "Repacking APK with classes.dex failed" }
 
 $alignedApk = Join-Path $buildDir "aligned.apk"
-& $zipalign -f -p 4 $unsignedApk $alignedApk
+& $zipalign -f -p 4 $repackedApk $alignedApk
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 # 9. Resolve signing keystore (env release keystore or ephemeral debug keystore in TEMP)

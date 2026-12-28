@@ -112,10 +112,35 @@ javac -encoding UTF-8 -source 17 -target 17 -Xlint:-options -classpath "${ANDROI
 mapfile -t CLASS_FILES < <(find "${CLASSES_DIR}" -type f -name '*.class')
 "${D8}" --release --min-api 26 --lib "${ANDROID_JAR}" --output "${DEX_DIR}" "${CLASS_FILES[@]}"
 
-# 8. Pack classes.dex and zipalign
-jar uf "${UNSIGNED_APK}" -C "${DEX_DIR}" classes.dex
+# 8. Repack APK with normalized POSIX paths + uncompressed classes.dex, then zipalign
+REPACKED_APK="${BUILD_DIR}/repacked.apk"
+python3 - "${UNSIGNED_APK}" "${DEX_DIR}/classes.dex" "${REPACKED_APK}" <<'PY'
+import sys, zipfile
+
+src_apk, dex_path, dst_apk = sys.argv[1], sys.argv[2], sys.argv[3]
+STORED_EXTS = (".png", ".ico", ".webp")
+
+with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(dst_apk, "w") as zout:
+    for info in zin.infolist():
+        if info.is_dir():
+            continue
+        norm_name = info.filename.replace("\\", "/")
+        if norm_name == "classes.dex" or norm_name == "META-INF/MANIFEST.MF":
+            continue
+        lower = norm_name.lower()
+        comp = zipfile.ZIP_STORED if (
+            info.compress_type == zipfile.ZIP_STORED
+            or norm_name == "resources.arsc"
+            or lower.endswith(STORED_EXTS)
+        ) else zipfile.ZIP_DEFLATED
+        out_info = zipfile.ZipInfo(norm_name, date_time=info.date_time)
+        out_info.compress_type = comp
+        out_info.external_attr = info.external_attr
+        zout.writestr(out_info, zin.read(info.filename), compress_type=comp)
+    zout.write(dex_path, "classes.dex", compress_type=zipfile.ZIP_STORED)
+PY
 ALIGNED_APK="${BUILD_DIR}/aligned.apk"
-"${ZIPALIGN}" -f -p 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
+"${ZIPALIGN}" -f -p 4 "${REPACKED_APK}" "${ALIGNED_APK}"
 
 # 9. Resolve signing keystore
 KS_PATH="${ANDROID_KEYSTORE_PATH:-}"

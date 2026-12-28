@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -50,7 +51,6 @@ public final class MainActivity extends Activity {
         interceptor = new AssetInterceptor(getAssets());
 
         boolean initialDark = resolveInitialDarkTheme();
-        applySystemBarsTheme(initialDark);
 
         webView = new WebView(this);
         webView.setBackgroundColor(initialDark ? COLOR_DARK_BG : COLOR_LIGHT_BG);
@@ -109,6 +109,7 @@ public final class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT
         ));
         setContentView(root);
+        applySystemBarsTheme(initialDark);
 
         captureIntentBundle(getIntent(), false);
         webView.loadUrl(AssetInterceptor.START_URL);
@@ -145,36 +146,45 @@ public final class MainActivity extends Activity {
     }
 
     public void applySystemBarsTheme(boolean dark) {
-        Window window = getWindow();
-        if (window == null) return;
-        int statusColor = dark ? COLOR_DARK_BG : COLOR_LIGHT_BG;
-        int navColor = dark ? COLOR_DARK_NAV : COLOR_LIGHT_NAV;
-        window.setStatusBarColor(statusColor);
-        window.setNavigationBarColor(navColor);
-        if (webView != null) {
-            webView.setBackgroundColor(statusColor);
-        }
+        try {
+            Window window = getWindow();
+            if (window == null) return;
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowInsetsController ctrl = window.getInsetsController();
-            if (ctrl != null) {
-                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                ctrl.setSystemBarsAppearance(dark ? 0 : mask, mask);
+            int statusColor = dark ? COLOR_DARK_BG : COLOR_LIGHT_BG;
+            int navColor = dark ? COLOR_DARK_NAV : COLOR_LIGHT_NAV;
+            window.setStatusBarColor(statusColor);
+            window.setNavigationBarColor(navColor);
+            if (webView != null) {
+                webView.setBackgroundColor(statusColor);
             }
-        } else {
-            @SuppressWarnings("deprecation")
-            int flags = window.getDecorView().getSystemUiVisibility();
-            if (dark) {
-                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+
+            View decor = window.getDecorView();
+            if (decor == null) return;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowInsetsController ctrl = window.getInsetsController();
+                if (ctrl != null) {
+                    int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    ctrl.setSystemBarsAppearance(dark ? 0 : mask, mask);
+                }
             } else {
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                @SuppressWarnings("deprecation")
+                int flags = decor.getSystemUiVisibility();
+                if (dark) {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                } else {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+                @SuppressWarnings("deprecation")
+                final int nextFlags = flags;
+                decor.setSystemUiVisibility(nextFlags);
             }
-            @SuppressWarnings("deprecation")
-            final int nextFlags = flags;
-            window.getDecorView().setSystemUiVisibility(nextFlags);
+        } catch (Throwable ignored) {
+            // Never allow OEM system-bar quirks to crash Activity startup
         }
     }
 
