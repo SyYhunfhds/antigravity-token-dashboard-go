@@ -43,7 +43,7 @@ jobs:
           retention-days: 1
 
   build-cross:
-    name: Build Windows & Linux (gf build)
+    name: Build Windows, Linux & macOS Fallback (gf build)
     runs-on: ubuntu-latest
     needs: frontend
     steps:
@@ -67,18 +67,19 @@ jobs:
           go install github.com/gogf/gf/cmd/gf/v2@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - name: Cross-compile Windows & Linux via gf build
+      - name: Cross-compile Windows, Linux & pure-Go macOS fallback via gf build
         run: |
           TAG="${GITHUB_REF_NAME:-dev}"
           gf build --system windows --arch amd64,386 --extra "-trimpath -ldflags=\"-s -w -H=windowsgui -X antigravity-token-dashboard-go/internal/config.AppVersion=${TAG}\""
           gf build --system linux --arch amd64,386 --extra "-trimpath -ldflags=\"-s -w -X antigravity-token-dashboard-go/internal/config.AppVersion=${TAG}\""
+          gf build --system darwin --arch arm64,amd64 --extra "-trimpath -ldflags=\"-s -w -X antigravity-token-dashboard-go/internal/config.AppVersion=${TAG}\""
 
-      - name: Package Windows & Linux archives
+      - name: Package Windows, Linux & macOS fallback archives
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME:-dev}"
-          mkdir -p release-out
+          mkdir -p release-out release-macos-fallback
 
           for ARCH in amd64 386; do
             STAGE="stage-win-${ARCH}"
@@ -102,6 +103,18 @@ jobs:
             rm -rf "${STAGE}"
           done
 
+          for ARCH in arm64 amd64; do
+            STAGE="stage-darwin-fallback-${ARCH}"
+            mkdir -p "${STAGE}/bin/darwin_${ARCH}" "${STAGE}/manifest/config"
+            cp "bin/darwin_${ARCH}/antigravity-dashboard" "${STAGE}/bin/darwin_${ARCH}/"
+            chmod +x "${STAGE}/bin/darwin_${ARCH}/antigravity-dashboard"
+            cp open_dashboard_go.command build_mac.sh README.md LICENSE "${STAGE}/"
+            chmod +x "${STAGE}/open_dashboard_go.command" "${STAGE}/build_mac.sh"
+            cp manifest/config/config.example.yaml "${STAGE}/manifest/config/"
+            tar -czf "release-macos-fallback/antigravity-dashboard-${TAG}-darwin-${ARCH}.tar.gz" -C "${STAGE}" .
+            rm -rf "${STAGE}"
+          done
+
       - name: Upload Windows & Linux archives
         uses: actions/upload-artifact@v4
         with:
@@ -120,10 +133,30 @@ jobs:
             bin/linux_386/antigravity-dashboard
           retention-days: 1
 
+      - name: Upload pure-Go macOS fallback archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: fallback-release-macos
+          path: release-macos-fallback/*
+          retention-days: 1
+
+      - name: Upload pure-Go macOS fallback raw binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: fallback-bins-macos
+          path: |
+            bin/darwin_arm64/antigravity-dashboard
+            bin/darwin_amd64/antigravity-dashboard
+          retention-days: 1
+
   build-macos:
     name: Build macOS Native Cocoa Tray (CGO_ENABLED=1)
     runs-on: macos-15
     needs: frontend
+    continue-on-error: true
+    timeout-minutes: 25
+    outputs:
+      native_built: ${{ steps.mark.outputs.native_built }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -186,6 +219,11 @@ jobs:
             bin/darwin_arm64/antigravity-dashboard
             bin/darwin_amd64/antigravity-dashboard
           retention-days: 1
+
+      - name: Mark native macOS build complete
+        id: mark
+        shell: bash
+        run: echo "native_built=true" >> "$GITHUB_OUTPUT"
 
   build-android:
     name: Build Android Read-Only APK
@@ -257,25 +295,68 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download platform archives
+      - name: Download base platform archives (Windows, Linux, Android, macOS fallback)
         uses: actions/download-artifact@v4
         with:
-          pattern: release-*
-          merge-multiple: true
+          name: release-cross
           path: dist-release
 
-      - name: Download raw binaries for all-in-one bundle
+      - name: Download Android APK archive
         uses: actions/download-artifact@v4
         with:
-          pattern: bins-*
-          merge-multiple: true
+          name: release-android
+          path: dist-release
+
+      - name: Download pure-Go macOS fallback archives
+        uses: actions/download-artifact@v4
+        with:
+          name: fallback-release-macos
+          path: dist-release
+
+      - name: Download Windows & Linux raw binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: bins-cross
           path: bundle-bins
 
-      - name: Build all-in-one archive & SHA256SUMS.txt
+      - name: Download pure-Go macOS fallback raw binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: fallback-bins-macos
+          path: bundle-bins
+
+      - name: Download native macOS Cocoa tray archives (override fallback)
+        if: needs.build-macos.outputs.native_built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: tmp-macos-release
+
+      - name: Download native macOS Cocoa tray raw binaries (override fallback)
+        if: needs.build-macos.outputs.native_built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: bins-macos
+          path: tmp-macos-bins
+
+      - name: Apply native macOS override & build all-in-one archive + SHA256SUMS.txt
         shell: bash
+        env:
+          MACOS_NATIVE: ${{ needs.build-macos.outputs.native_built }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME:-dev}"
+
+          if [[ "${MACOS_NATIVE}" == "true" ]]; then
+            echo "Using native macOS Cocoa tray builds (CGO_ENABLED=1)"
+            cp -f tmp-macos-release/* dist-release/
+            cp -Rf tmp-macos-bins/* bundle-bins/
+            echo "" > release-notes-extra.md
+          else
+            echo "::warning::macOS-15 runner unavailable or timed out; falling back to pure-Go cross-compiled macOS binaries (CGO_ENABLED=0, without native Cocoa tray icon)."
+            printf '%s\n' '> **Note**: Due to GitHub Actions `macos-15` runner unavailability during this release, the macOS archives in this release use pure-Go cross-compiled binaries (`CGO_ENABLED=0`, full Web UI / LaunchAgent / sync functionality without native Cocoa menu bar icon). Run `./build_mac.sh` locally on macOS if you need the native Cocoa tray icon.' > release-notes-extra.md
+          fi
+
           STAGE="Antigravity-Dashboard-${TAG}"
           mkdir -p "${STAGE}/bin" "${STAGE}/manifest/config"
           cp -R bundle-bins/* "${STAGE}/bin/"
@@ -294,4 +375,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist-release/*
+          body_path: release-notes-extra.md
           generate_release_notes: true
