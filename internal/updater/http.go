@@ -12,8 +12,10 @@ import (
 type SchemeName string
 
 const (
-	SchemeHTTPS SchemeName = "https"
-	SchemeHTTP  SchemeName = "http"
+	SchemeHTTPS   SchemeName = "https"
+	SchemeHTTP    SchemeName = "http"
+	SchemeSocks5  SchemeName = "socks5"
+	SchemeSocks5H SchemeName = "socks5h"
 )
 
 type HostName string
@@ -26,6 +28,7 @@ const (
 	HostGHReleases    HostName = "github-releases.githubusercontent.com"
 	HostLoopIP        HostName = "127.0.0.1"
 	HostLocalhost     HostName = "localhost"
+	HostLoopV6        HostName = "::1"
 )
 
 func isLoopbackBase(rawBase string) bool {
@@ -72,10 +75,10 @@ func validateURL(u *url.URL, allowLoopback bool) error {
 	return nil
 }
 
-func newHTTPClient(timeout time.Duration, allowLoopback bool, userAgent string) *http.Client {
+func newHTTPClient(timeout time.Duration, allowLoopback bool, userAgent string, rawProxy string) *http.Client {
 	var (
 		tr = &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
+			Proxy:               newProxyFn(rawProxy),
 			IdleConnTimeout:     time.Duration(IdleTimeout),
 			TLSHandshakeTimeout: time.Duration(TLSTimeout),
 		}

@@ -269,7 +269,7 @@ func (u *Updater) Check(ctx context.Context) Status {
 	u.mu.Unlock()
 
 	var (
-		client = newHTTPClient(time.Duration(CheckTimeout), allowLoopback, userAgent)
+		client = newHTTPClient(time.Duration(CheckTimeout), allowLoopback, userAgent, settings.Proxy)
 	)
 	defer client.CloseIdleConnections()
 
@@ -443,6 +443,7 @@ func (u *Updater) Apply(ctx context.Context) (Status, error) {
 		assetSize     = u.status.AssetSize
 		checksumURL   = u.checksumURL
 		allowLoopback = isLoopbackBase(u.settings.APIBase)
+		proxy         = u.settings.Proxy
 		userAgent     = string(UserAgentPrefix) + u.currentVersion
 		exePath       = u.exePath
 		goos          = u.goos
@@ -458,7 +459,7 @@ func (u *Updater) Apply(ctx context.Context) (Status, error) {
 	)
 	u.mu.Unlock()
 
-	go u.runApply(assetURL, assetName, assetSize, checksumURL, allowLoopback, userAgent, exePath, goos, onRestart)
+	go u.runApply(assetURL, assetName, assetSize, checksumURL, allowLoopback, proxy, userAgent, exePath, goos, onRestart)
 	return snap, nil
 }
 
@@ -468,6 +469,7 @@ func (u *Updater) runApply(
 	assetSize int64,
 	checksumURL string,
 	allowLoopback bool,
+	proxy string,
 	userAgent string,
 	exePath string,
 	goos string,
@@ -486,7 +488,7 @@ func (u *Updater) runApply(
 	defer os.RemoveAll(tmpDir)
 
 	var (
-		client = newHTTPClient(time.Duration(DownloadTimeout), allowLoopback, userAgent)
+		client = newHTTPClient(time.Duration(DownloadTimeout), allowLoopback, userAgent, proxy)
 	)
 	defer client.CloseIdleConnections()
 

@@ -434,6 +434,7 @@ export interface UpdateSettings {
   repo: string;
   check_interval_minutes: number;
   api_base?: string;
+  proxy?: string;
 }
 
 export interface DashboardSettings {

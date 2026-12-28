@@ -59,9 +59,11 @@ const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
   enabled: true,
   repo: 'SyYhunfhds/antigravity-token-dashboard-go',
   check_interval_minutes: 360,
+  proxy: '',
 };
 
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const PROXY_URL_PATTERN = /^(https?|socks5h?):\/\/\S+$/i;
 
 interface SettingsTabProps {
   onSettingsSaved?: (res: SettingsResponse) => void;
@@ -278,6 +280,10 @@ export function SettingsTab({
     if (!androidMode && (!Number.isInteger(upd.check_interval_minutes) || upd.check_interval_minutes < 15)) {
       return '自动检查更新间隔（分钟）必须是不小于 15 的整数。';
     }
+    const proxyVal = (upd.proxy || '').trim();
+    if (!androidMode && proxyVal && !PROXY_URL_PATTERN.test(proxyVal)) {
+      return '更新代理格式无效，请使用 http://、https://、socks5:// 或 socks5h:// 地址，或留空自动跟随系统代理。';
+    }
     return null;
   };
 
@@ -324,6 +330,7 @@ export function SettingsTab({
           check_interval_minutes: Math.trunc(
             (draft.update ?? DEFAULT_UPDATE_SETTINGS).check_interval_minutes,
           ),
+          ...(androidMode ? {} : { proxy: ((draft.update ?? DEFAULT_UPDATE_SETTINGS).proxy || '').trim() }),
         },
       };
       const updated = await saveSettings(payload);
@@ -723,6 +730,31 @@ export function SettingsTab({
             </div>
             )}
           </div>
+
+          {!androidMode && (
+            <div>
+              <label htmlFor="cfg-update-proxy" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                更新代理（可选）
+              </label>
+              <input
+                id="cfg-update-proxy"
+                type="text"
+                value={updateDraft.proxy || ''}
+                onChange={(e) =>
+                  setDraft((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          update: { ...(prev.update ?? DEFAULT_UPDATE_SETTINGS), proxy: e.target.value },
+                        }
+                      : prev,
+                  )
+                }
+                placeholder="留空自动跟随系统代理，如 http://127.0.0.1:10808 或 socks5://127.0.0.1:10808"
+                className={`${inputCls} font-mono-num`}
+              />
+            </div>
+          )}
         </div>
       </section>
 

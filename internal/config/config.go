@@ -46,7 +46,29 @@ const (
 	RepoPattern RepoRule = `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`
 )
 
+type ProxyScheme string
+
+const (
+	ProxyHTTP    ProxyScheme = "http"
+	ProxyHTTPS   ProxyScheme = "https"
+	ProxySocks5  ProxyScheme = "socks5"
+	ProxySocks5H ProxyScheme = "socks5h"
+)
+
 var repoRegexp = regexp.MustCompile(string(RepoPattern))
+
+func validProxy(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Hostname() == "" {
+		return false
+	}
+	switch ProxyScheme(strings.ToLower(u.Scheme)) {
+	case ProxyHTTP, ProxyHTTPS, ProxySocks5, ProxySocks5H:
+		return true
+	default:
+		return false
+	}
+}
 
 type TelemetrySettings struct {
 	TeamEnabled bool   `yaml:"team_enabled" json:"team_enabled" default:"false"`
@@ -59,6 +81,7 @@ type UpdateSettings struct {
 	Repo                 string `yaml:"repo" json:"repo" default:"SyYhunfhds/antigravity-token-dashboard-go"`
 	CheckIntervalMinutes int    `yaml:"check_interval_minutes" json:"check_interval_minutes" default:"360"`
 	APIBase              string `yaml:"api_base" json:"api_base" default:"https://api.github.com"`
+	Proxy                string `yaml:"proxy" json:"proxy" default:""`
 }
 
 type DashboardSettings struct {
@@ -295,6 +318,7 @@ func (m *Manager) Validate(s DashboardSettings) error {
 	var (
 		repo    = strings.TrimSpace(s.Update.Repo)
 		apiBase = strings.TrimSpace(s.Update.APIBase)
+		proxy   = strings.TrimSpace(s.Update.Proxy)
 	)
 	if !repoRegexp.MatchString(repo) {
 		return fmt.Errorf("update.repo 必须符合 owner/repo 格式")
@@ -307,6 +331,9 @@ func (m *Manager) Validate(s DashboardSettings) error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("update.api_base 必须是有效的 http:// 或 https:// 地址")
 		}
+	}
+	if proxy != "" && !validProxy(proxy) {
+		return fmt.Errorf("update.proxy 必须是有效的 http://、https://、socks5:// 或 socks5h:// 地址")
 	}
 	return nil
 }
@@ -321,6 +348,7 @@ func (m *Manager) Save(s DashboardSettings) error {
 		s.Telemetry.CAFile = strings.TrimSpace(s.Telemetry.CAFile)
 		s.Update.Repo = strings.TrimSpace(s.Update.Repo)
 		s.Update.APIBase = strings.TrimRight(strings.TrimSpace(s.Update.APIBase), "/")
+		s.Update.Proxy = strings.TrimSpace(s.Update.Proxy)
 	}
 	if s.Update.APIBase == "" {
 		s.Update.APIBase = m.defaults.Update.APIBase

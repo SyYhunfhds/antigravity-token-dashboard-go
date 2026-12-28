@@ -19,3 +19,4 @@ dashboard:
     repo: "SyYhunfhds/antigravity-token-dashboard-go"      # GitHub 仓库（owner/repo）
     check_interval_minutes: 360                            # 自动检查周期（分钟，最小 15）
     api_base: "https://api.github.com"                     # GitHub API 基地址
+    proxy: ""                                              # 可选更新代理（留空自动跟随系统代理，如 http://127.0.0.1:10808 或 socks5://127.0.0.1:10808）
