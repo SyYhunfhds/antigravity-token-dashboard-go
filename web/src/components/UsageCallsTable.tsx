@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Database, Info } from 'lucide-react';
 import type { CallRow, CurrencyMode } from '../types/telemetry';
+import type { CallSortField, CallSortState } from '../lib/usage';
 import {
   formatDurationCompact,
   formatFullTimestamp,
@@ -13,66 +14,78 @@ import { PREF_PREFIX, usePersistedState } from '../lib/storage';
 
 interface UsageCallsTableProps {
   rows: CallRow[];
+  sortState: CallSortState;
+  onToggleSort: (field: CallSortField) => void;
   unavailable?: string;
   currency: CurrencyMode;
   gbpRate: number;
   onSessionClick: (sessionId: string) => void;
 }
 
-type CallSortField = 'time' | 'model';
-type SortOrder = 'asc' | 'desc';
-
-const isCallSortState = (v: unknown): v is { field: CallSortField; order: SortOrder } =>
-  typeof v === 'object' &&
-  v !== null &&
-  ((v as { field?: unknown }).field === 'time' || (v as { field?: unknown }).field === 'model') &&
-  ((v as { order?: unknown }).order === 'asc' || (v as { order?: unknown }).order === 'desc');
-
 const isPageSize = (v: unknown): v is number => v === 25 || v === 50 || v === 100;
 
 export function UsageCallsTable({
   rows,
+  sortState,
+  onToggleSort,
   unavailable,
   currency,
   gbpRate,
   onSessionClick,
 }: UsageCallsTableProps) {
-  const [sortState, setSortState] = usePersistedState<{ field: CallSortField; order: SortOrder }>(
-    `${PREF_PREFIX}calls_sort_v2`,
-    { field: 'time', order: 'desc' },
-    isCallSortState,
-  );
   const [pageIndex, setPageIndex] = useState(0);
   const [pageSize, setPageSize] = usePersistedState<number>(
     `${PREF_PREFIX}calls_page_size`,
     50,
     isPageSize,
   );
+  const tableRef = useRef<HTMLTableElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   const toggleSort = (field: CallSortField) => {
-    setSortState((prev) =>
-      prev.field === field
-        ? { field, order: prev.order === 'asc' ? 'desc' : 'asc' }
-        : { field, order: field === 'model' ? 'asc' : 'desc' },
-    );
+    onToggleSort(field);
     setPageIndex(0);
   };
 
-  const sortedRows = useMemo(() => {
-    const dir = sortState.order === 'asc' ? 1 : -1;
-    return [...rows].sort((a, b) => {
-      if (sortState.field === 'model') {
-        return dir * a.modelName.localeCompare(b.modelName, 'zh-CN') || (b.ms ?? -Infinity) - (a.ms ?? -Infinity);
-      }
-      return dir * ((a.ms ?? -Infinity) - (b.ms ?? -Infinity));
-    });
-  }, [rows, sortState]);
+  const positionDetail = useCallback((groupEl: HTMLDivElement) => {
+    const tip = groupEl.lastElementChild as HTMLElement | null;
+    if (!tip) return;
+    const anchor = groupEl.getBoundingClientRect();
+    const bounds = scrollRef.current?.getBoundingClientRect();
+    const visible = bounds
+      ? anchor.right > bounds.left && anchor.left < bounds.right && anchor.bottom > 0 && anchor.top < window.innerHeight
+      : anchor.bottom > 0 && anchor.top < window.innerHeight;
+    tip.style.display = visible ? '' : 'none';
+    if (!visible) return;
+    const left = anchor.left + (anchor.width - tip.offsetWidth) / 2;
+    const above = anchor.top - tip.offsetHeight - 6;
+    const top = above >= 8 ? above : anchor.bottom + 6;
+    tip.style.left = `${Math.max(8, Math.min(left, document.documentElement.clientWidth - tip.offsetWidth - 8))}px`;
+    tip.style.top = `${Math.max(8, Math.min(top, window.innerHeight - tip.offsetHeight - 8))}px`;
+  }, []);
 
-  const total = sortedRows.length;
+  const repositionDetails = useCallback(() => {
+    const table = tableRef.current;
+    if (!table) return;
+    for (const groupEl of table.querySelectorAll<HTMLDivElement>('.group:hover, .group:focus-within')) {
+      positionDetail(groupEl);
+    }
+  }, [positionDetail]);
+
+  useEffect(() => {
+    window.addEventListener('resize', repositionDetails);
+    window.addEventListener('scroll', repositionDetails, true);
+    return () => {
+      window.removeEventListener('resize', repositionDetails);
+      window.removeEventListener('scroll', repositionDetails, true);
+    };
+  }, [repositionDetails]);
+
+  const total = rows.length;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(pageIndex, pageCount - 1);
   const start = safePage * pageSize;
-  const pageRows = sortedRows.slice(start, start + pageSize);
+  const pageRows = rows.slice(start, start + pageSize);
 
   const fmtCost = (val: number | null | undefined) => {
     if (val == null || !Number.isFinite(val)) return '—';
@@ -81,8 +94,15 @@ export function UsageCallsTable({
 
   return (
     <div className="dash-card overflow-hidden">
-      <div className="overflow-x-auto" role="region" tabIndex={0} aria-label="逐条调用明细表">
-        <table className="w-full min-w-[960px] text-left">
+      <div
+        ref={scrollRef}
+        onScroll={repositionDetails}
+        className="overflow-x-auto"
+        role="region"
+        tabIndex={0}
+        aria-label="逐条调用明细表"
+      >
+        <table ref={tableRef} className="w-full min-w-[960px] text-left">
           <thead>
             <tr className="border-b border-slate-200 bg-slate-50/90 text-xs font-medium tracking-wide text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
               <th scope="col" className="whitespace-nowrap px-4 py-3">工作区</th>
@@ -136,12 +156,11 @@ export function UsageCallsTable({
                 </td>
               </tr>
             ) : (
-              pageRows.map((row, idx) => {
+              pageRows.map((row) => {
                 const ttftText = formatDurationCompact(row.ttft);
                 const latencyText = formatDurationCompact(row.latency);
                 const tpsText = formatTps(row.output, row.latency);
                 const displayCost = row.actualCost ?? row.cost;
-                const popPos = idx < 2 ? 'top-full mt-1.5' : 'bottom-full mb-1.5';
 
                 return (
                   <tr
@@ -224,7 +243,11 @@ export function UsageCallsTable({
                           </div>
                         </div>
 
-                        <div className="group relative inline-flex">
+                        <div
+                          className="group relative inline-flex"
+                          onMouseEnter={(e) => positionDetail(e.currentTarget)}
+                          onFocus={(e) => positionDetail(e.currentTarget)}
+                        >
                           <button
                             type="button"
                             aria-label="查看 Token 详情"
@@ -233,7 +256,7 @@ export function UsageCallsTable({
                             <Info className="h-3.5 w-3.5" />
                           </button>
                           <div
-                            className={`pointer-events-none invisible absolute left-1/2 z-50 w-52 -translate-x-1/2 rounded-lg border border-slate-200 bg-white p-2.5 text-xs text-slate-700 opacity-0 shadow-lg transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 ${popPos}`}
+                            className="pointer-events-none invisible fixed z-50 w-52 rounded-lg border border-slate-200 bg-white p-2.5 text-xs text-slate-700 opacity-0 shadow-lg transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                           >
                             <div className="flex justify-between gap-3 py-0.5">
                               <span className="text-slate-400">未缓存输入</span>
@@ -280,7 +303,11 @@ export function UsageCallsTable({
                           {fmtCost(displayCost)}
                         </span>
                         {displayCost != null && (
-                          <div className="group relative inline-flex">
+                          <div
+                            className="group relative inline-flex"
+                            onMouseEnter={(e) => positionDetail(e.currentTarget)}
+                            onFocus={(e) => positionDetail(e.currentTarget)}
+                          >
                             <button
                               type="button"
                               aria-label="查看费用详情"
@@ -289,7 +316,7 @@ export function UsageCallsTable({
                               <Info className="h-3.5 w-3.5" />
                             </button>
                             <div
-                              className={`pointer-events-none invisible absolute left-1/2 z-50 w-44 -translate-x-1/2 rounded-lg border border-slate-200 bg-white p-2.5 text-xs text-slate-700 opacity-0 shadow-lg transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 ${popPos}`}
+                              className="pointer-events-none invisible fixed z-50 w-44 rounded-lg border border-slate-200 bg-white p-2.5 text-xs text-slate-700 opacity-0 shadow-lg transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                             >
                               <div className="flex justify-between gap-3 py-0.5">
                                 <span className="text-slate-400">订阅实际</span>

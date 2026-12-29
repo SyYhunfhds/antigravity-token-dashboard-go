@@ -98,7 +98,7 @@ export function TeamProfileModal({
 
           <div>
             <div className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-300">图表配色</div>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid grid-cols-8 gap-2">
               {TEAM_COLOR_PRESETS.map((preset) => (
                 <button
                   key={preset}
@@ -106,7 +106,7 @@ export function TeamProfileModal({
                   aria-label={`使用颜色 ${preset}`}
                   aria-pressed={color === preset}
                   onClick={() => setColor(preset)}
-                  className={`h-6 w-6 cursor-pointer rounded-md border-2 transition-transform hover:scale-105 ${
+                  className={`h-6 w-full cursor-pointer rounded-md border-2 transition-transform hover:scale-105 ${
                     color === preset ? 'border-slate-900 dark:border-white' : 'border-transparent'
                   }`}
                   style={{ backgroundColor: preset }}

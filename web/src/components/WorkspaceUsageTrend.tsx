@@ -138,7 +138,18 @@ export function WorkspaceUsageTrend({
       scales: {
         x: {
           grid: { color: colors.grid },
-          ticks: { color: colors.text, font: { size: 10 }, maxRotation: 0, autoSkipPadding: 14 },
+          ticks: {
+            color: colors.text,
+            maxRotation: 0,
+            minRotation: 0,
+            autoSkip: true,
+            autoSkipPadding: 18,
+            font: { size: 10 },
+            callback(_val, idx) {
+              const raw = visibleBuckets[idx]?.date ?? '';
+              return raw.length > 10 ? raw.slice(5) : raw;
+            },
+          },
         },
         y: {
           min: 0,

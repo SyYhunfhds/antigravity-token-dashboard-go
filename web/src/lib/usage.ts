@@ -627,7 +627,9 @@ export function aggregatePersonalOverview(
   };
 }
 
-export function effectiveTeamMemberColors(teamUsage: TeamUsagePayload | null): Map<string, string> {
+export function effectiveTeamMemberColors(
+  teamUsage: Pick<TeamUsagePayload, 'members' | 'member_colors' | 'member' | 'color'> | null,
+): Map<string, string> {
   if (!teamUsage) return new Map();
   const ids = new Set((teamUsage.members ?? []).map(([id]) => id));
   const explicit = new Map<string, string>();
@@ -737,6 +739,7 @@ export function aggregateFamilyOverview(
     isAllGroups?: boolean;
     activeGroup?: string;
     teamSnapshots?: ReadonlyMap<string, TeamUsagePayload>;
+    teamInFlight?: boolean;
   },
 ): { buckets: OverviewBucket[]; models: DistributionRow[]; groups: DistributionRow[]; status: string } {
   const emptyResult = {
@@ -774,13 +777,18 @@ export function aggregateFamilyOverview(
       if (snap) entries.push({ group, snapshot: snap });
     }
     if (!entries.length) {
-      return { ...emptyResult, status: '正在读取全部家庭组数据…' };
+      return {
+        ...emptyResult,
+        status: options?.teamInFlight ? '正在读取全部家庭组数据…' : '暂未收到家庭组数据，等待下次同步。',
+      };
     }
     const loadedNames = entries.map((e) => e.group.name).join(' + ');
     const latestSync = Math.max(0, ...entries.map((e) => Number(e.snapshot.lastSync) || 0));
     let status =
       entries.length < teamGroups.length
-        ? `正在读取全部家庭组，已载入 ${loadedNames}`
+        ? options?.teamInFlight
+          ? `正在读取全部家庭组，已载入 ${loadedNames}`
+          : `部分家庭组数据暂不可用，已载入 ${loadedNames}`
         : `全部（${loadedNames}）`;
     if (latestSync > 0) {
       status += ` · 上次同步 ${formatShortStamp(latestSync * 1000)}`;
@@ -796,20 +804,26 @@ export function aggregateFamilyOverview(
     const members = new Map<string, InternalGroup>();
 
     const allNames = new Map<string, string>();
-    const allColors = new Map<string, string>();
+    const explicitColors: Record<string, string> = {};
     const memberGroupNames = new Map<string, string>();
     for (const { group, snapshot: snap } of entries) {
-      const snapColors = effectiveTeamMemberColors(snap);
+      const snapColors = snap.member_colors;
       for (const [memberId, name] of snap.members ?? []) {
         if (!allNames.has(memberId)) {
           allNames.set(memberId, name);
           memberGroupNames.set(memberId, group.name);
         }
-        if (!allColors.has(memberId) && snapColors.has(memberId)) {
-          allColors.set(memberId, snapColors.get(memberId)!);
+        if (!(memberId in explicitColors) && snapColors && snapColors[memberId]) {
+          explicitColors[memberId] = snapColors[memberId];
         }
       }
     }
+    const allColors = effectiveTeamMemberColors({
+      members: [...allNames],
+      member_colors: explicitColors,
+      member: teamUsage.member,
+      color: teamUsage.color,
+    });
     const nicknames = new Map<string, number>();
     for (const name of allNames.values()) nicknames.set(name, (nicknames.get(name) ?? 0) + 1);
 
@@ -1487,6 +1501,23 @@ export function summarizeUsage(
     sessions: topSessions,
     paths: sortGroups(paths),
   };
+}
+
+export type CallSortField = 'time' | 'model';
+export type SortOrder = 'asc' | 'desc';
+export interface CallSortState {
+  field: CallSortField;
+  order: SortOrder;
+}
+
+export function sortCallRows(rows: readonly CallRow[], sort: CallSortState): CallRow[] {
+  const dir = sort.order === 'asc' ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    if (sort.field === 'model') {
+      return dir * a.modelName.localeCompare(b.modelName, 'zh-CN') || (b.ms ?? -Infinity) - (a.ms ?? -Infinity);
+    }
+    return dir * ((a.ms ?? -Infinity) - (b.ms ?? -Infinity));
+  });
 }
 
 export function exportCallsToCsv(rows: CallRow[]): void {

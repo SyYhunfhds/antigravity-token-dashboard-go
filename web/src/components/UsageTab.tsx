@@ -7,7 +7,13 @@ import type {
   TelemetryData,
   UsageSubTab,
 } from '../types/telemetry';
-import type { UsageFilterValues, UsageSummaryResult } from '../lib/usage';
+import {
+  sortCallRows,
+  type CallSortField,
+  type CallSortState,
+  type UsageFilterValues,
+  type UsageSummaryResult,
+} from '../lib/usage';
 import { formatMoneyFixed, formatNumber } from '../lib/format';
 import { isOneOf, PREF_PREFIX, usePersistedState } from '../lib/storage';
 import { UsageTimeBar } from './UsageTimeBar';
@@ -31,7 +37,7 @@ interface UsageTabProps {
   gbpRate: number;
   onFilterChange: (patch: Partial<UsageFilterValues>) => void;
   onFilterReset: () => void;
-  onExportCsv: () => void;
+  onExportCsv: (rows: CallRow[]) => void;
   onInspectSession: (convo: TelemetryConversation) => void;
   onInspectById: (sessionId: string) => void;
 }
@@ -45,6 +51,12 @@ const isSessionSort = (v: unknown): v is { key: SortKey; asc: boolean } =>
   v !== null &&
   (VALID_SORT_KEYS as readonly string[]).includes(String((v as { key?: unknown }).key)) &&
   typeof (v as { asc?: unknown }).asc === 'boolean';
+
+const isCallSortState = (v: unknown): v is CallSortState =>
+  typeof v === 'object' &&
+  v !== null &&
+  ((v as { field?: unknown }).field === 'time' || (v as { field?: unknown }).field === 'model') &&
+  ((v as { order?: unknown }).order === 'asc' || (v as { order?: unknown }).order === 'desc');
 
 const PAGE_SIZE = 20;
 
@@ -77,11 +89,26 @@ export function UsageTab({
     { key: 'cost', asc: false },
     isSessionSort,
   );
+  const [callsSort, setCallsSort] = usePersistedState<CallSortState>(
+    `${PREF_PREFIX}calls_sort_v2`,
+    { field: 'time', order: 'desc' },
+    isCallSortState,
+  );
   const sortKey = sortState.key;
   const sortAsc = sortState.asc;
   const [page, setPage] = useState(0);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const toggleCallsSort = (field: CallSortField) => {
+    setCallsSort((prev) =>
+      prev.field === field
+        ? { field, order: prev.order === 'asc' ? 'desc' : 'asc' }
+        : { field, order: field === 'model' ? 'asc' : 'desc' },
+    );
+  };
+
+  const sortedCallRows = useMemo(() => sortCallRows(filteredRows, callsSort), [filteredRows, callsSort]);
 
   const toggleSort = (key: SortKey) => {
     setSortState((prev) => (prev.key === key ? { key, asc: !prev.asc } : { key, asc: false }));
@@ -293,7 +320,7 @@ export function UsageTab({
           setPage(0);
           onFilterReset();
         }}
-        onExportCsv={onExportCsv}
+        onExportCsv={() => onExportCsv(sortedCallRows)}
       />
 
       {/* Pill Sub-Tabs */}
@@ -338,7 +365,9 @@ export function UsageTab({
 
       {subTab === 'calls' && (
         <UsageCallsTable
-          rows={filteredRows}
+          rows={sortedCallRows}
+          sortState={callsSort}
+          onToggleSort={toggleCallsSort}
           unavailable={unavailable}
           currency={currency}
           gbpRate={gbpRate}

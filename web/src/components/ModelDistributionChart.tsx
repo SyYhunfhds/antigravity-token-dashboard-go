@@ -107,7 +107,7 @@ export function ModelDistributionChart({
 
   return (
     <div className="dash-card min-w-0 p-4">
-      <div className="mb-4 flex items-center justify-between gap-3">
+      <div className="mb-4 flex min-h-8 items-center justify-between gap-3">
         <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
           {activeView === 'model_distribution' ? '模型分布' : rankingLabel}
         </h3>
@@ -139,11 +139,11 @@ export function ModelDistributionChart({
       </div>
 
       {displayStats.length > 0 ? (
-        <div className="flex flex-col items-center gap-4 xl:flex-row xl:items-center xl:gap-4">
-          <div className="h-36 w-36 shrink-0">
+        <div className="flex min-h-[216px] flex-col items-center gap-4 sm:flex-row sm:items-center sm:gap-5 xl:gap-6">
+          <div className="h-40 w-40 shrink-0 sm:h-48 sm:w-48 lg:h-52 lg:w-52">
             <Doughnut data={chartData} options={options} />
           </div>
-          <div className="max-h-52 w-full min-w-0 flex-1 overflow-auto">
+          <div className="max-h-[216px] w-full min-w-0 flex-1 overflow-auto">
             <table className="w-full text-xs">
               <thead>
                 <tr className="text-slate-500 dark:text-slate-400">
@@ -285,7 +285,7 @@ export function ModelDistributionChart({
           </div>
         </div>
       ) : (
-        <div className="flex h-48 items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+        <div className="flex h-[216px] items-center justify-center text-sm text-slate-500 dark:text-slate-400">
           暂无数据
         </div>
       )}

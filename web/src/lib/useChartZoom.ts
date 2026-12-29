@@ -69,23 +69,14 @@ export function useChartZoom({ total, zoomRange, onZoomChange, chartRef }: UseCh
     if (!el) return null;
     const rect = el.getBoundingClientRect();
     const area = chartRef.current?.chartArea;
-    if (area && area.right > area.left) {
-      return {
-        rect,
-        left: area.left,
-        right: area.right,
-        top: area.top,
-        bottom: area.bottom,
-        width: area.right - area.left,
-      };
-    }
+    if (!area || area.right <= area.left || area.bottom <= area.top) return null;
     return {
       rect,
-      left: 0,
-      right: rect.width,
-      top: 0,
-      bottom: rect.height,
-      width: Math.max(1, rect.width),
+      left: area.left,
+      right: area.right,
+      top: area.top,
+      bottom: area.bottom,
+      width: area.right - area.left,
     };
   }, [chartRef]);
 
@@ -94,18 +85,24 @@ export function useChartZoom({ total, zoomRange, onZoomChange, chartRef }: UseCh
     const el = containerRef.current;
     if (!el) return;
     const handleWheel = (event: WheelEvent) => {
-      const { total: count, currentRange: active, onZoomChange: emit } = stateRef.current;
-      if (!Number.isFinite(count) || count < 3) return;
-      const zoomingIn = event.deltaY < 0;
-      if (!zoomingIn && !active) return; // At 100%, allow normal page scrolling down.
-
       const area = chartPlotArea();
       if (!area) return;
       const localX = event.clientX - area.rect.left;
       const localY = event.clientY - area.rect.top;
-      if (localY < area.top - 8 || localY > area.bottom + 24) return;
+      if (localX < area.left - 8 || localX > area.right + 8 || localY < area.top - 8 || localY > area.bottom + 24) {
+        return;
+      }
 
+      // Cursor is inside the chart plot area: always absorb wheel so zooming to bounds never scrolls the page.
       event.preventDefault();
+      const st = stateRef.current;
+      if (!event.deltaY || st.dragMode) return;
+
+      const { total: count, currentRange: active, onZoomChange: emit } = st;
+      if (!Number.isFinite(count) || count < 3) return;
+      const zoomingIn = event.deltaY < 0;
+      if (!zoomingIn && !active) return;
+
       const ratio = Math.max(0, Math.min(1, (localX - area.left) / area.width));
       const curStart = active ? active.start : 0;
       const curEnd = active ? active.end : count - 1;
@@ -174,30 +171,42 @@ export function useChartZoom({ total, zoomRange, onZoomChange, chartRef }: UseCh
     }
   }, []);
 
-  const stopDrag = useCallback(() => {
-    const st = stateRef.current;
-    if (st.dragMode === 'brush' && st.dragMoved && st.brush && st.brush.widthPx >= 12 && st.dragArea) {
-      const base = st.dragInitialRange || { start: 0, end: st.total - 1 };
-      const span = base.end - base.start;
-      const r0 = Math.max(0, Math.min(1, (st.brush.leftPx - st.dragArea.left) / st.dragArea.width));
-      const r1 = Math.max(
-        0,
-        Math.min(1, (st.brush.leftPx + st.brush.widthPx - st.dragArea.left) / st.dragArea.width),
-      );
-      const start = Math.round(base.start + r0 * span);
-      const end = Math.max(start + 1, Math.round(base.start + r1 * span));
-      st.onZoomChange(clampZoomRange({ start, end }, st.total));
-    }
-    st.dragMode = null;
-    st.dragArea = null;
-    st.dragInitialRange = null;
-    st.dragMoved = false;
-    st.brush = null;
-    setIsPanning(false);
-    setBrush(null);
-    window.removeEventListener('mousemove', onWindowMouseMove);
-    window.removeEventListener('mouseup', stopDrag);
-  }, [onWindowMouseMove]);
+  const stopDrag = useCallback(
+    (event?: Event) => {
+      const st = stateRef.current;
+      if (
+        event?.type === 'mouseup' &&
+        st.dragMode === 'brush' &&
+        st.dragMoved &&
+        st.brush &&
+        st.brush.widthPx >= 12 &&
+        st.dragArea
+      ) {
+        const base = st.dragInitialRange || { start: 0, end: st.total - 1 };
+        const span = base.end - base.start;
+        const r0 = Math.max(0, Math.min(1, (st.brush.leftPx - st.dragArea.left) / st.dragArea.width));
+        const r1 = Math.max(
+          0,
+          Math.min(1, (st.brush.leftPx + st.brush.widthPx - st.dragArea.left) / st.dragArea.width),
+        );
+        const start = Math.min(base.end - 1, Math.round(base.start + r0 * span));
+        const end = Math.max(start + 1, Math.round(base.start + r1 * span));
+        st.onZoomChange(clampZoomRange({ start, end }, st.total));
+      }
+      st.dragMode = null;
+      st.dragArea = null;
+      st.dragInitialRange = null;
+      st.dragMoved = false;
+      st.brush = null;
+      setIsPanning(false);
+      setBrush(null);
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', stopDrag);
+      window.removeEventListener('blur', stopDrag);
+      window.removeEventListener('resize', stopDrag);
+    },
+    [onWindowMouseMove],
+  );
 
   const onMouseDown = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -218,6 +227,8 @@ export function useChartZoom({ total, zoomRange, onZoomChange, chartRef }: UseCh
       setIsPanning(st.dragMode === 'pan');
       window.addEventListener('mousemove', onWindowMouseMove);
       window.addEventListener('mouseup', stopDrag);
+      window.addEventListener('blur', stopDrag);
+      window.addEventListener('resize', stopDrag);
     },
     [chartPlotArea, onWindowMouseMove, stopDrag],
   );
@@ -229,8 +240,16 @@ export function useChartZoom({ total, zoomRange, onZoomChange, chartRef }: UseCh
 
   useEffect(() => {
     return () => {
+      const st = stateRef.current;
+      st.dragMode = null;
+      st.dragArea = null;
+      st.dragInitialRange = null;
+      st.dragMoved = false;
+      st.brush = null;
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', stopDrag);
+      window.removeEventListener('blur', stopDrag);
+      window.removeEventListener('resize', stopDrag);
     };
   }, [onWindowMouseMove, stopDrag]);
 

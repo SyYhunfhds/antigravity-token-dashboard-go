@@ -45,6 +45,7 @@ interface OverviewTabProps {
   teamUsage: TeamUsagePayload | null;
   teamSnapshots: ReadonlyMap<string, TeamUsagePayload>;
   teamEnabled: boolean;
+  teamInFlight?: boolean;
   scope: OverviewScope;
   onScopeChange: (scope: OverviewScope) => void;
   peekGroup: string;
@@ -88,6 +89,7 @@ export function OverviewTab({
   teamUsage,
   teamSnapshots,
   teamEnabled,
+  teamInFlight = false,
   scope,
   onScopeChange,
   peekGroup,
@@ -192,10 +194,11 @@ export function OverviewTab({
       Boolean(teamUsage?.is_peeking) ||
       (Boolean(peekGroup) && Boolean(ownGroup) && peekGroup !== ownGroup));
 
-  // Auto-reset zoom when query parameters or scope/group change
+  // Auto-reset zoom when query parameters or scope/group change (ignore background team updates in personal mode)
+  const zoomGroupKey = family ? activeViewedGroup : '';
   useEffect(() => {
     setZoomRange(null);
-  }, [scope, activeViewedGroup, grain, range, customDates.start, customDates.end]);
+  }, [scope, zoomGroupKey, grain, range, customDates.start, customDates.end]);
 
   const activeGroupSnapshot = useMemo(() => {
     if (isAllGroups) return teamUsage;
@@ -231,7 +234,7 @@ export function OverviewTab({
     const endDateStr = range === 'custom' ? customDates.end : formatLocalDate(end);
 
     if (tracks && !tracks.length) {
-      if (isAllGroups && teamGroups.length > 1 && teamSnapshots.size < teamGroups.length) {
+      if (isAllGroups && teamInFlight && teamGroups.length > 1 && teamSnapshots.size < teamGroups.length) {
         return {
           startDateStr,
           endDateStr,
@@ -275,6 +278,7 @@ export function OverviewTab({
         isAllGroups,
         activeGroup: activeViewedGroup,
         teamSnapshots,
+        teamInFlight,
       });
       return {
         startDateStr,
@@ -359,6 +363,7 @@ export function OverviewTab({
     turnsError,
     teamUsage,
     teamEnabled,
+    teamInFlight,
   ]);
 
   // Overview hides 'all' from its pinned pills
@@ -711,7 +716,7 @@ export function OverviewTab({
         <div className="space-y-5">
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             <ModelDistributionChart
-              key={`model-dist-${scope}-${activeViewedGroup}`}
+              key={`model-dist-${scope}-${zoomGroupKey}`}
               modelStats={computed.models}
               groupStats={computed.groups}
               family={family}
@@ -719,7 +724,7 @@ export function OverviewTab({
               gbpRate={gbpRate}
             />
             <TokenUsageTrend
-              key={`token-trend-${scope}-${activeViewedGroup}`}
+              key={`token-trend-${scope}-${zoomGroupKey}`}
               trendData={computed.buckets}
               dark={dark}
               family={family}
@@ -730,7 +735,7 @@ export function OverviewTab({
             />
           </div>
           <WorkspaceUsageTrend
-            key={`workspace-trend-${scope}-${activeViewedGroup}`}
+            key={`workspace-trend-${scope}-${zoomGroupKey}`}
             buckets={computed.buckets}
             groups={computed.groups}
             family={family}

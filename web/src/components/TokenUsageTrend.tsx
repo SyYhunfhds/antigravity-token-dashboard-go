@@ -224,10 +224,10 @@ export function TokenUsageTrend({
 
   return (
     <div className="dash-card min-w-0 p-4">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <div className="mb-4 flex min-h-8 flex-wrap items-center justify-between gap-2 sm:h-8 sm:flex-nowrap">
         <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Token 使用趋势</h3>
         {isZoomed && (
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {zoomSpanText && (
               <span className="font-mono-num rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                 {zoomSpanText}
@@ -249,7 +249,7 @@ export function TokenUsageTrend({
           onMouseDown={onMouseDown}
           onDoubleClick={onDoubleClick}
           title="滚轮缩放时间轴 · 框选放大 · 缩放后拖拽平移 · 双击重置"
-          className={`relative h-52 select-none ${
+          className={`relative h-[216px] select-none ${
             isPanning ? 'cursor-grabbing' : isZoomed ? 'cursor-grab' : 'cursor-crosshair'
           }`}
         >
@@ -267,7 +267,7 @@ export function TokenUsageTrend({
           )}
         </div>
       ) : (
-        <div className="flex h-52 items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+        <div className="flex h-[216px] items-center justify-center text-sm text-slate-500 dark:text-slate-400">
           暂无数据
         </div>
       )}

@@ -268,6 +268,7 @@ export function App() {
   const [teamEnabled, setTeamEnabled] = useState<boolean>(() => isLocalLiveHost());
   const [teamUsage, setTeamUsage] = useState<TeamUsagePayload | null>(null);
   const [teamSnapshots, setTeamSnapshots] = useState<Map<string, TeamUsagePayload>>(() => new Map());
+  const [teamInFlight, setTeamInFlight] = useState(false);
   const [teamGroupSaving, setTeamGroupSaving] = useState(false);
   const [teamGroupStatus, setTeamGroupStatus] = useState('');
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -290,6 +291,7 @@ export function App() {
   const teamRevMapRef = useRef<Map<string, string>>(new Map());
   const teamUsageRef = useRef<TeamUsagePayload | null>(null);
   const teamSnapshotsRef = useRef<Map<string, TeamUsagePayload>>(new Map());
+  const teamInFlightCountRef = useRef(0);
   const prefetchBusyRef = useRef<string | null>(null);
   const lastAutoSyncRef = useRef<number>(0);
 
@@ -373,12 +375,13 @@ export function App() {
     });
   }, []);
 
-  // P1.6: Ctrl+B / Cmd+B sidebar toggle shortcut (ignoring editable inputs)
+  // P1.6 / R41: Ctrl+B / Cmd+B sidebar toggle shortcut (ignoring repeat and editable inputs via composedPath)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
       if (e.key.toLowerCase() !== 'b') return;
-      const target = e.target as HTMLElement | null;
+      const rawTarget = (typeof e.composedPath === 'function' ? e.composedPath()[0] : null) ?? e.target;
+      const target = rawTarget instanceof HTMLElement ? rawTarget : null;
       if (
         target &&
         (target.tagName === 'INPUT' ||
@@ -389,7 +392,7 @@ export function App() {
         return;
       }
       e.preventDefault();
-      toggleSidebar();
+      if (!e.repeat) toggleSidebar();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -497,60 +500,67 @@ export function App() {
       const groups = curUsage?.groups ?? [];
       const ownGroup = curUsage?.own_group || curUsage?.group || groups[0]?.id || '';
 
-      // P0.1: All-groups mode fetches every group in parallel
-      if (targetGroup === TEAM_ALL_GROUPS_ID && groups.length > 1) {
+      teamInFlightCountRef.current += 1;
+      setTeamInFlight(true);
+      try {
+        // P0.1: All-groups mode fetches every group in parallel
+        if (targetGroup === TEAM_ALL_GROUPS_ID && groups.length > 1) {
+          try {
+            const results = await Promise.all(
+              groups.map(async (g) => {
+                const rev = force ? undefined : teamRevMapRef.current.get(g.id);
+                const queryGroup = g.id === ownGroup ? undefined : g.id;
+                const res = await getTeamUsage(rev, queryGroup, force);
+                return { group: g, res };
+              }),
+            );
+            if (results.some((r) => r.res.status === 404)) {
+              setTeamEnabled(false);
+              return;
+            }
+            for (const { group, res } of results) {
+              if (res.data) {
+                const prevSnap = teamSnapshotsRef.current.get(group.id) ?? null;
+                const merged = mergeTeamPayload(prevSnap, res.data);
+                rememberSnapshot(merged);
+                if (group.id === ownGroup) {
+                  setTeamUsage(merged);
+                }
+              }
+            }
+          } catch {
+            // keep last snapshots
+          }
+          return;
+        }
+
         try {
-          const results = await Promise.all(
-            groups.map(async (g) => {
-              const rev = force ? undefined : teamRevMapRef.current.get(g.id);
-              const queryGroup = g.id === ownGroup ? undefined : g.id;
-              const res = await getTeamUsage(rev, queryGroup, force);
-              return { group: g, res };
-            }),
-          );
-          if (results.some((r) => r.res.status === 404)) {
+          const effectiveKey = targetGroup || ownGroup || '__own__';
+          const knownRev = force ? undefined : teamRevMapRef.current.get(effectiveKey);
+          const queryGroup = targetGroup && targetGroup !== ownGroup ? targetGroup : undefined;
+          const res = await getTeamUsage(knownRev, queryGroup, force);
+          if (res.status === 304) return;
+          if (res.status === 404) {
             setTeamEnabled(false);
             return;
           }
-          for (const { group, res } of results) {
-            if (res.data) {
-              const prevSnap = teamSnapshotsRef.current.get(group.id) ?? null;
-              const merged = mergeTeamPayload(prevSnap, res.data);
-              rememberSnapshot(merged);
-              if (group.id === ownGroup) {
-                setTeamUsage(merged);
-              }
+          if (res.data) {
+            const groupKey = res.data.group || effectiveKey;
+            const prevSnap = teamSnapshotsRef.current.get(groupKey) ?? teamUsageRef.current;
+            const merged = mergeTeamPayload(prevSnap, res.data);
+            if (merged.revision) {
+              teamRevMapRef.current.set(groupKey, merged.revision);
             }
+            setTeamUsage(merged);
+            rememberSnapshot(merged);
+            void warmAlternateGroup(merged, groupKey);
           }
         } catch {
-          // keep last snapshots
+          setTeamUsage((prev) => (prev ? { ...prev, status: '本机后台连接失败，显示上次同步的数据' } : prev));
         }
-        return;
-      }
-
-      try {
-        const effectiveKey = targetGroup || ownGroup || '__own__';
-        const knownRev = force ? undefined : teamRevMapRef.current.get(effectiveKey);
-        const queryGroup = targetGroup && targetGroup !== ownGroup ? targetGroup : undefined;
-        const res = await getTeamUsage(knownRev, queryGroup, force);
-        if (res.status === 304) return;
-        if (res.status === 404) {
-          setTeamEnabled(false);
-          return;
-        }
-        if (res.data) {
-          const groupKey = res.data.group || effectiveKey;
-          const prevSnap = teamSnapshotsRef.current.get(groupKey) ?? teamUsageRef.current;
-          const merged = mergeTeamPayload(prevSnap, res.data);
-          if (merged.revision) {
-            teamRevMapRef.current.set(groupKey, merged.revision);
-          }
-          setTeamUsage(merged);
-          rememberSnapshot(merged);
-          void warmAlternateGroup(merged, groupKey);
-        }
-      } catch {
-        setTeamUsage((prev) => (prev ? { ...prev, status: '本机后台连接失败，显示上次同步的数据' } : prev));
+      } finally {
+        teamInFlightCountRef.current = Math.max(0, teamInFlightCountRef.current - 1);
+        setTeamInFlight(teamInFlightCountRef.current > 0);
       }
     },
     [teamEnabled, stopped, peekGroup, mergeTeamPayload, rememberSnapshot, warmAlternateGroup],
@@ -1223,29 +1233,10 @@ export function App() {
       )}
 
       {/* Main Content Area */}
-      <div className={`flex min-w-0 flex-1 flex-col ${androidMode ? 'pb-20' : 'pb-16 md:pb-0'}`}>
-        <div className="mx-auto w-full max-w-[1440px] px-3.5 py-4 sm:px-6 sm:py-5">
-          {bundleToast && (
-            <div
-              role="status"
-              className={`mb-4 rounded-xl border px-4 py-2.5 text-xs font-medium ${
-                bundleToast.kind === 'err'
-                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-              }`}
-            >
-              {bundleToast.text}
-            </div>
-          )}
-          {isDemo && (
-            <div className="mb-4 rounded-xl border border-amber-500/30 border-l-4 border-l-amber-500 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
-              <strong className="mr-2">交互演示模式</strong>
-              当前展示为演示数据集。
-            </div>
-          )}
-
-          {/* Simplified Header Bar (P1.6) */}
-          <header className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--card-border)] pb-3.5">
+      <div className={`flex min-w-0 flex-1 flex-col overflow-x-clip ${androidMode ? 'pb-20' : 'pb-16 md:pb-0'}`}>
+        {/* Sticky Frosted-Glass Header Bar */}
+        <div className="sticky top-0 z-30 w-full border-b border-slate-200/80 bg-slate-50/92 backdrop-blur-md dark:border-slate-800/80 dark:bg-[#080a0f]/88">
+          <header className="mx-auto flex min-h-[60px] w-full max-w-[1440px] flex-wrap items-center justify-between gap-3 px-3.5 py-2 sm:px-6">
             <div className="flex flex-wrap items-baseline gap-2.5">
               <h1 className="text-lg font-bold tracking-tight text-slate-900 sm:text-xl dark:text-white">
                 {activePageTitle}
@@ -1420,6 +1411,27 @@ export function App() {
               </div>
             </div>
           </header>
+        </div>
+
+        <div className="mx-auto w-full max-w-[1440px] px-3.5 py-4 sm:px-6 sm:py-5">
+          {bundleToast && (
+            <div
+              role="status"
+              className={`mb-4 rounded-xl border px-4 py-2.5 text-xs font-medium ${
+                bundleToast.kind === 'err'
+                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              {bundleToast.text}
+            </div>
+          )}
+          {isDemo && (
+            <div className="mb-4 rounded-xl border border-amber-500/30 border-l-4 border-l-amber-500 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <strong className="mr-2">交互演示模式</strong>
+              当前展示为演示数据集。
+            </div>
+          )}
 
           {/* Active Tab View */}
           <main>
@@ -1442,6 +1454,7 @@ export function App() {
                 teamUsage={teamUsage}
                 teamSnapshots={teamSnapshots}
                 teamEnabled={teamEnabled}
+                teamInFlight={teamInFlight}
                 scope={effectiveScope}
                 onScopeChange={(next) => {
                   if (androidMode) return;
@@ -1477,7 +1490,7 @@ export function App() {
                 gbpRate={gbpRate}
                 onFilterChange={(patch) => setUsageFilters((prev) => ({ ...prev, ...patch }))}
                 onFilterReset={() => setUsageFilters(DEFAULT_USAGE_FILTERS)}
-                onExportCsv={() => exportCallsToCsv(filteredCallRows)}
+                onExportCsv={(rows) => exportCallsToCsv(rows)}
                 onInspectSession={(c) => setInspectedConvo(c)}
                 onInspectById={handleInspectById}
               />
