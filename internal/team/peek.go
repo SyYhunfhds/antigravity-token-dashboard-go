@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"antigravity-token-dashboard-go/internal/aggregator"
 )
 
 type PeekMode uint8
@@ -17,22 +21,46 @@ const (
 	PeekOther
 )
 
+type PullMode uint8
+
+const (
+	PullLocal PullMode = iota + 1
+	PullStale
+	PullForce
+)
+
 type WireHeader string
 
 const (
-	HeaderUsage      WireHeader = "X-Antigravity-Usage"
-	HeaderMatch      WireHeader = "If-None-Match"
-	HeaderETag       WireHeader = "ETag"
-	HeaderColor      WireHeader = "X-Antigravity-Member-Colors"
-	HeaderGroup      WireHeader = "X-Antigravity-Groups"
-	HeaderCursor     WireHeader = "X-Antigravity-Cursor"
-	HeaderCursorMode WireHeader = "X-Antigravity-Cursor-Mode"
+	HeaderUsage       WireHeader = "X-Antigravity-Usage"
+	HeaderHourlyOnly  WireHeader = "X-Antigravity-Hourly-Only"
+	HeaderHistory     WireHeader = "X-Antigravity-History"
+	HeaderMatch       WireHeader = "If-None-Match"
+	HeaderETag        WireHeader = "ETag"
+	HeaderColor       WireHeader = "X-Antigravity-Member-Colors"
+	HeaderGroup       WireHeader = "X-Antigravity-Groups"
+	HeaderCursor      WireHeader = "X-Antigravity-Cursor"
+	HeaderCursorMode  WireHeader = "X-Antigravity-Cursor-Mode"
+	HeaderCatalog     WireHeader = "X-Model-Catalog-Version"
+	HeaderRelease     WireHeader = "X-Antigravity-Release"
+	HeaderContentType WireHeader = "Content-Type"
+	HeaderContentEnc  WireHeader = "Content-Encoding"
+	HeaderAuth        WireHeader = "Authorization"
 )
 
 type HeaderVal string
 
 const (
-	ValTrue HeaderVal = "1"
+	ValTrue     HeaderVal = "1"
+	ValMimeJSON HeaderVal = "application/json"
+	ValGzip     HeaderVal = "gzip"
+	ValBearer   HeaderVal = "Bearer "
+)
+
+type FlightKey string
+
+const (
+	FlightMetaKey FlightKey = "__meta__"
 )
 
 type SyncNote string
@@ -51,7 +79,9 @@ const (
 type TimeLimit time.Duration
 
 const (
-	PeekTTL TimeLimit = TimeLimit(15 * time.Second)
+	PeekTTL     TimeLimit = TimeLimit(15 * time.Second)
+	MetaTTL     TimeLimit = TimeLimit(6 * time.Hour)
+	MetaFailTTL TimeLimit = TimeLimit(5 * time.Minute)
 )
 
 type ByteLimit int64
@@ -95,6 +125,13 @@ type peekEntry struct {
 	Status    SyncNote
 }
 
+type historyProbe struct {
+	Sent   bool
+	Newest int64
+	Rows   []json.RawMessage
+	Digest string
+}
+
 func copyOwnColors(src map[string]string, member string, ownColor string) map[string]string {
 	var (
 		out = copyColors(src)
@@ -123,8 +160,8 @@ func copyGroups(src []map[string]string) []GroupInfo {
 	)
 	for _, m := range src {
 		out = append(out, GroupInfo{
-			ID:   m["id"],
-			Name: m["name"],
+			ID:   m[string(FieldID)],
+			Name: m[string(FieldName)],
 		})
 	}
 	return out
@@ -165,71 +202,173 @@ func (c *Client) OwnGroup(ctx context.Context) string {
 	return c.profile.TeamGroup
 }
 
+func (c *Client) runFlight(ctx context.Context, key string, fn func()) {
+	c.mu.Lock()
+	if c.flightMap == nil {
+		c.flightMap = make(map[string]chan struct{})
+	}
+	if existing, busy := c.flightMap[key]; busy {
+		c.mu.Unlock()
+		select {
+		case <-existing:
+		case <-ctx.Done():
+		}
+		return
+	}
+	var (
+		waitCh = make(chan struct{})
+	)
+	c.flightMap[key] = waitCh
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		if cur, ok := c.flightMap[key]; ok && cur == waitCh {
+			delete(c.flightMap, key)
+		}
+		c.mu.Unlock()
+		close(waitCh)
+	}()
+
+	fn()
+}
+
+// RefreshMeta performs a lightweight GET /v1/groups refresh (cached 6h) without pulling usage rows.
+func (c *Client) RefreshMeta(ctx context.Context) {
+	c.mu.Lock()
+	var (
+		disabled = c.disabled
+		baseURL  = c.baseURL
+		httpCli  = c.httpClient
+		now      = time.Now()
+		due      = !disabled && baseURL != "" && (c.nextMeta.IsZero() || !now.Before(c.nextMeta))
+	)
+	if due {
+		c.nextMeta = now.Add(time.Duration(MetaFailTTL))
+	}
+	c.mu.Unlock()
+
+	if !due {
+		return
+	}
+
+	c.runFlight(ctx, string(FlightMetaKey), func() {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+string(PathGroups), nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set(string(HeaderUsage), string(ValTrue))
+		resp, err := httpCli.Do(req)
+		if err != nil {
+			return
+		}
+		defer drainBody(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(MaxPeekBytes)))
+		if err != nil {
+			return
+		}
+		var (
+			wire []wireGroup
+		)
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			return
+		}
+		var (
+			parsed = parseWireGroups(wire)
+		)
+		if len(parsed) == 0 {
+			return
+		}
+		c.mu.Lock()
+		{
+			c.groups = parsed
+			var (
+				gen = c.applyRespMetaLocked(resp.Header)
+			)
+			c.acceptGenLocked(gen)
+			c.nextMeta = time.Now().Add(time.Duration(MetaTTL))
+		}
+		c.mu.Unlock()
+	})
+}
+
 // ViewGroup returns either the own group's view or a strictly read-only peeked group view.
-// Peeking never modifies team-usage.db, never POSTs local usage, and never touches shared_quota.json.
-func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string, force bool) GroupView {
+// PullLocal never triggers GET /v1/usage (may trigger lightweight GET /v1/groups if stale > 6h).
+// PullStale / PullForce fetch on demand with 15s TTL and unified singleflight deduplication.
+func (c *Client) ViewGroup(ctx context.Context, groupID string, knownRev string, pull PullMode) GroupView {
 	c.mu.Lock()
 	_ = c.ensureProfile(ctx)
 	var (
 		target   = strings.TrimSpace(groupID)
 		ownGroup = c.profile.TeamGroup
 		mode     = c.peekMode(target, ownGroup)
+		disabled = c.disabled
+		baseURL  = c.baseURL
+		httpCli  = c.httpClient
+		epoch    = c.groupEpoch
+		now      = time.Now()
+		metaDue  = !disabled && baseURL != "" && (c.nextMeta.IsZero() || !now.Before(c.nextMeta))
 	)
+	if pull == PullLocal {
+		c.mu.Unlock()
+		if metaDue {
+			c.RefreshMeta(ctx)
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if mode == PeekOwn {
+			return c.ownViewLocked(knownRev)
+		}
+		return c.peekViewLocked(target, knownRev)
+	}
+
 	if mode == PeekOwn {
 		var (
-			view = c.ownViewLocked(knownRev)
+			needPull   = !disabled && baseURL != "" && (pull == PullForce || !c.hasSnap || c.lastPullAt.IsZero() || now.Sub(c.lastPullAt) >= time.Duration(PeekTTL))
+			prevETag   = c.revision
+			prevCursor string
+			prevHourly []json.RawMessage
 		)
+		if c.hasSnap {
+			prevCursor = c.cursor
+			prevHourly = c.shared.Hourly
+		}
 		c.mu.Unlock()
-		return view
+
+		if needPull {
+			c.runFlight(ctx, ownGroup, func() {
+				c.fetchOwn(ctx, httpCli, epoch, ownGroup, prevETag, prevCursor, prevHourly)
+			})
+		}
+
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.ownViewLocked(knownRev)
 	}
 
 	var (
-		disabled   = c.disabled
-		baseURL    = c.baseURL
-		httpCli    = c.httpClient
 		entry      = c.peekMap[target]
-		now        = time.Now()
-		needPull   = !disabled && baseURL != "" && (force || entry == nil || now.Sub(entry.FetchedAt) >= time.Duration(PeekTTL))
+		needPull   = !disabled && baseURL != "" && (pull == PullForce || entry == nil || now.Sub(entry.FetchedAt) >= time.Duration(PeekTTL))
 		prevETag   string
 		prevCursor string
-		waitCh     chan struct{}
-		ownRun     bool
+		prevHourly []json.RawMessage
 	)
 	if entry != nil {
 		prevETag = entry.Revision
 		if entry.HasSnap {
 			prevCursor = entry.Cursor
-		}
-	}
-	if needPull {
-		if c.peekFlight == nil {
-			c.peekFlight = make(map[string]chan struct{})
-		}
-		if existing, busy := c.peekFlight[target]; busy {
-			waitCh = existing
-		} else {
-			waitCh = make(chan struct{})
-			c.peekFlight[target] = waitCh
-			ownRun = true
+			prevHourly = entry.Data.Hourly
 		}
 	}
 	c.mu.Unlock()
 
 	if needPull {
-		if ownRun {
-			c.fetchPeek(ctx, httpCli, target, prevETag, prevCursor)
-			c.mu.Lock()
-			if cur, ok := c.peekFlight[target]; ok && cur == waitCh {
-				delete(c.peekFlight, target)
-			}
-			c.mu.Unlock()
-			close(waitCh)
-		} else if waitCh != nil {
-			select {
-			case <-waitCh:
-			case <-ctx.Done():
-			}
-		}
+		c.runFlight(ctx, target, func() {
+			c.fetchPeek(ctx, httpCli, target, prevETag, prevCursor, prevHourly)
+		})
 	}
 
 	c.mu.Lock()
@@ -311,9 +450,227 @@ func (c *Client) peekViewLocked(groupID string, knownRev string) GroupView {
 	return view
 }
 
-func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID string, prevETag string, prevCursor string) {
-	defer httpCli.CloseIdleConnections()
-	resp, err := c.doUsageGet(ctx, httpCli, groupID, prevETag, prevCursor)
+func prepareHistoryProbe(prevCursor string, prevHourly []json.RawMessage, nowUnix int64) historyProbe {
+	if prevCursor != "" || len(prevHourly) == 0 {
+		return historyProbe{}
+	}
+	newest, rows, digest := calcUsageHistory(prevHourly, nowUnix)
+	if digest == "" {
+		return historyProbe{}
+	}
+	return historyProbe{
+		Sent:   true,
+		Newest: newest,
+		Rows:   rows,
+		Digest: digest,
+	}
+}
+
+func decodeUsageSnap(raw []byte, respHdr http.Header, probe historyProbe) (wireSnap, error) {
+	var (
+		snap wireSnap
+	)
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return wireSnap{}, err
+	}
+	if respHdr.Get(string(HeaderHourlyOnly)) == string(ValTrue) {
+		if snap.HistoryBefore != nil {
+			if probe.Sent && *snap.HistoryBefore == probe.Newest && validNewestHourly(snap.Hourly, probe.Newest) {
+				snap.Hourly = append(snap.Hourly, probe.Rows...)
+			}
+		}
+		snap.Rows = deriveRowsFromHourly(snap.Hourly)
+	}
+	return snap, nil
+}
+
+func (c *Client) fetchOwn(
+	ctx context.Context,
+	httpCli *http.Client,
+	epoch int,
+	groupID string,
+	prevETag string,
+	prevCursor string,
+	prevHourly []json.RawMessage,
+) {
+	var (
+		now     = time.Now()
+		nowUnix = now.UTC().Unix()
+		probe   = prepareHistoryProbe(prevCursor, prevHourly, nowUnix)
+	)
+	resp, err := c.doUsageGet(ctx, httpCli, groupID, prevETag, prevCursor, probe.Digest)
+	if err != nil {
+		c.log.Warningf(ctx, "按需拉取家庭组 %s 失败：%v", groupID, err)
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.lastPullAt = now
+			if isTLSErr(err) {
+				c.status = string(NoteBadTLS)
+			} else {
+				c.status = string(NoteFail)
+			}
+		}
+		c.mu.Unlock()
+		return
+	}
+	if prevCursor != "" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusGone) {
+		drainBody(resp.Body)
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.cursor = ""
+		}
+		c.mu.Unlock()
+		probe = historyProbe{}
+		resp, err = c.doUsageGet(ctx, httpCli, groupID, "", "", "")
+		if err != nil {
+			c.log.Warningf(ctx, "按需回退全量拉取家庭组 %s 失败：%v", groupID, err)
+			c.mu.Lock()
+			if epoch == c.groupEpoch {
+				c.lastPullAt = now
+				if isTLSErr(err) {
+					c.status = string(NoteBadTLS)
+				} else {
+					c.status = string(NoteFail)
+				}
+			}
+			c.mu.Unlock()
+			return
+		}
+	}
+	defer drainBody(resp.Body)
+
+	var (
+		hdrCursor = strings.TrimSpace(resp.Header.Get(string(HeaderCursor)))
+		hdrMode   = resp.Header.Get(string(HeaderCursorMode))
+		hdrETag   = resp.Header.Get(string(HeaderETag))
+	)
+	if resp.StatusCode == http.StatusNotModified {
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			var (
+				gen = c.applyRespMetaLocked(resp.Header)
+				ts  = nowUnix
+			)
+			{
+				c.acceptGenLocked(gen)
+				if hdrCursor != "" {
+					c.cursor = hdrCursor
+				}
+				if hdrETag != "" {
+					c.revision = hdrETag
+				}
+				c.lastPullAt = now
+				c.nextMeta = now.Add(time.Duration(MetaTTL))
+				c.lastSync = &ts
+				c.status = string(NoteSynced)
+			}
+		}
+		c.mu.Unlock()
+		return
+	}
+	if resp.StatusCode == http.StatusNotFound && groupID != DefaultGroupID {
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.lastPullAt = now
+			c.status = string(NoteBadGrp)
+		}
+		c.mu.Unlock()
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		c.log.Warningf(ctx, "按需拉取家庭组 %s 返回 HTTP %d", groupID, resp.StatusCode)
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.lastPullAt = now
+			c.status = string(NoteFail)
+		}
+		c.mu.Unlock()
+		return
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(MaxPeekBytes)))
+	if err != nil {
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.lastPullAt = now
+			c.status = string(NoteFail)
+		}
+		c.mu.Unlock()
+		return
+	}
+	snap, err := decodeUsageSnap(raw, resp.Header, probe)
+	if err != nil {
+		c.mu.Lock()
+		if epoch == c.groupEpoch {
+			c.lastPullAt = now
+			c.status = string(NoteFail)
+		}
+		c.mu.Unlock()
+		return
+	}
+
+	var (
+		nextGrps = parseWireGroups(snap.Groups)
+		oldest, _ = hourBounds(nowUnix)
+	)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.groupEpoch {
+		return
+	}
+	var (
+		gen = c.applyRespMetaLocked(resp.Header)
+	)
+	c.acceptGenLocked(gen)
+	var (
+		delta  = isDeltaResp(hdrMode, snap, c.hasSnap)
+		parsed = applySnap(c.shared, snap, delta)
+		ts     = nowUnix
+	)
+	{
+		if len(nextGrps) > 0 {
+			c.groups = nextGrps
+		}
+		c.shared = parsed
+		c.hasSnap = true
+		c.cursor = hdrCursor
+		c.lastPullAt = now
+		c.nextMeta = now.Add(time.Duration(MetaTTL))
+		c.lastSync = &ts
+		c.status = string(NoteSynced)
+	}
+	if hdrETag != "" {
+		c.revision = hdrETag
+	} else {
+		c.revision = fmt.Sprintf("rev-%d", nowUnix)
+	}
+
+	if len(snap.AccountQuota) > 0 && NullToken(strings.TrimSpace(string(snap.AccountQuota))) != NullLiteral {
+		var (
+			sq aggregator.SharedQuotaState
+		)
+		if json.Unmarshal(snap.AccountQuota, &sq) == nil && len(sq.Buckets) > 0 && sq.UpdatedAt >= oldest {
+			c.sharedQuota = &sq
+			_ = os.MkdirAll(c.stateDir, os.FileMode(SharedDirPerm))
+			_ = os.WriteFile(filepath.Join(c.stateDir, SharedQuotaFile), snap.AccountQuota, os.FileMode(SharedPerm))
+		}
+	}
+}
+
+func (c *Client) fetchPeek(
+	ctx context.Context,
+	httpCli *http.Client,
+	groupID string,
+	prevETag string,
+	prevCursor string,
+	prevHourly []json.RawMessage,
+) {
+	var (
+		now     = time.Now()
+		nowUnix = now.UTC().Unix()
+		probe   = prepareHistoryProbe(prevCursor, prevHourly, nowUnix)
+	)
+	resp, err := c.doUsageGet(ctx, httpCli, groupID, prevETag, prevCursor, probe.Digest)
 	if err != nil {
 		c.log.Warningf(ctx, "只读拉取家庭组 %s 失败：%v", groupID, err)
 		if isTLSErr(err) {
@@ -326,7 +683,8 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 	if prevCursor != "" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusGone) {
 		drainBody(resp.Body)
 		c.clearPeekCursor(groupID)
-		resp, err = c.doUsageGet(ctx, httpCli, groupID, "", "")
+		probe = historyProbe{}
+		resp, err = c.doUsageGet(ctx, httpCli, groupID, "", "", "")
 		if err != nil {
 			c.log.Warningf(ctx, "只读拉取家庭组 %s 回退全量失败：%v", groupID, err)
 			if isTLSErr(err) {
@@ -340,8 +698,6 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 	defer drainBody(resp.Body)
 
 	var (
-		now       = time.Now()
-		nowUnix   = now.UTC().Unix()
 		hdrCursor = strings.TrimSpace(resp.Header.Get(string(HeaderCursor)))
 		hdrETag   = resp.Header.Get(string(HeaderETag))
 	)
@@ -379,10 +735,8 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 		return
 	}
 
-	var (
-		snap wireSnap
-	)
-	if err := json.Unmarshal(raw, &snap); err != nil {
+	snap, err := decodeUsageSnap(raw, resp.Header, probe)
+	if err != nil {
 		c.setPeekNote(groupID, NoteFail)
 		return
 	}
@@ -414,12 +768,7 @@ func (c *Client) fetchPeek(ctx context.Context, httpCli *http.Client, groupID st
 		parsed = applySnap(base, snap, delta)
 	)
 	{
-		if resp.Header.Get(string(HeaderColor)) == string(ValTrue) {
-			c.supportsColors = true
-		}
-		if resp.Header.Get(string(HeaderGroup)) == string(ValTrue) {
-			c.supportsGroups = true
-		}
+		_ = c.applyRespMetaLocked(resp.Header)
 		c.peekMap[groupID] = &peekEntry{
 			Data:      parsed,
 			Revision:  rev,
@@ -441,6 +790,7 @@ func (c *Client) doUsageGet(
 	groupID string,
 	prevETag string,
 	prevCursor string,
+	historyDigest string,
 ) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.usageURL(groupID, prevCursor), nil)
 	if err != nil {
@@ -448,8 +798,12 @@ func (c *Client) doUsageGet(
 	}
 	{
 		req.Header.Set(string(HeaderUsage), string(ValTrue))
+		req.Header.Set(string(HeaderHourlyOnly), string(ValTrue))
 		if prevETag != "" {
 			req.Header.Set(string(HeaderMatch), prevETag)
+		}
+		if prevCursor == "" && historyDigest != "" {
+			req.Header.Set(string(HeaderHistory), historyDigest)
 		}
 	}
 	return httpCli.Do(req)

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"antigravity-token-dashboard-go/internal/aggregator"
@@ -31,6 +32,13 @@ const (
 	defMinGap    schedWait = schedWait(3 * time.Second)
 	forceMinWait schedWait = schedWait(5 * time.Second)
 	minReloadGap schedWait = schedWait(5 * time.Second)
+	idleCutoff   schedWait = schedWait(3 * time.Minute)
+)
+
+type schedScale int64
+
+const (
+	idleScale schedScale = 2
 )
 
 type filePerm os.FileMode
@@ -98,6 +106,7 @@ type Scheduler struct {
 	lastFinished time.Time
 	revision     int
 	wakeCh       chan struct{}
+	lastActive   atomic.Int64
 }
 
 // NewSchedulerWithInjector builds Scheduler using samber/do dependencies.
@@ -154,14 +163,56 @@ func NewScheduler(
 	if log == nil {
 		log = g.Log()
 	}
-	return &Scheduler{
-		opts:       opts,
-		log:        log,
-		cat:        cat,
-		trajClient: trajClient,
-		teamClient: teamClient,
-		wakeCh:     make(chan struct{}, int(wakeCap)),
+	var (
+		sched = &Scheduler{
+			opts:       opts,
+			log:        log,
+			cat:        cat,
+			trajClient: trajClient,
+			teamClient: teamClient,
+			wakeCh:     make(chan struct{}, int(wakeCap)),
+		}
+	)
+	sched.lastActive.Store(time.Now().Unix())
+	return sched
+}
+
+// TouchActive records foreground UI activity and wakes the loop if returning from an idle period.
+func (s *Scheduler) TouchActive() {
+	var (
+		now  = time.Now()
+		prev = s.lastActive.Swap(now.Unix())
+	)
+	if prev > 0 && now.Unix()-prev >= int64(time.Duration(idleCutoff)/time.Second) {
+		s.mu.RLock()
+		var (
+			stale = !s.inProgress && !s.lastFinished.IsZero() && now.Sub(s.lastFinished) >= s.opts.Interval
+		)
+		s.mu.RUnlock()
+		if stale {
+			s.signalWake()
+		}
 	}
+}
+
+// LastActiveUnix returns the last recorded foreground activity timestamp in Unix seconds.
+func (s *Scheduler) LastActiveUnix() int64 {
+	return s.lastActive.Load()
+}
+
+func (s *Scheduler) effectiveInterval(now time.Time) time.Duration {
+	s.mu.RLock()
+	var (
+		base = s.opts.Interval
+	)
+	s.mu.RUnlock()
+	var (
+		last = s.lastActive.Load()
+	)
+	if last > 0 && now.Unix()-last >= int64(time.Duration(idleCutoff)/time.Second) {
+		return base * time.Duration(idleScale)
+	}
+	return base
 }
 
 func (s *Scheduler) Latest() *aggregator.ExportResult {
@@ -492,13 +543,9 @@ func (s *Scheduler) StartLoop(ctx context.Context) {
 				res.ConvoCount, res.ExportSeconds, res.LiveQuota != nil && res.LiveQuota.Available)
 		}
 
-		s.mu.RLock()
 		var (
-			interval = s.opts.Interval
-		)
-		s.mu.RUnlock()
-		var (
-			timer = time.NewTimer(interval)
+			interval = s.effectiveInterval(time.Now())
+			timer    = time.NewTimer(interval)
 		)
 		select {
 		case <-ctx.Done():

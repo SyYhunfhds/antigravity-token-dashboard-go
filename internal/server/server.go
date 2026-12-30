@@ -11,6 +11,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"antigravity-token-dashboard-go/assets"
 	"antigravity-token-dashboard-go/internal/config"
@@ -66,13 +68,14 @@ const (
 
 // Server wraps the GoFrame v2 HTTP server with embedded static assets and dashboard APIs.
 type Server struct {
-	gfServer  *ghttp.Server
-	cfg       *config.AppConfig
-	log       *glog.Logger
-	themePath string
-	sched     *syncer.Scheduler
-	ctrl      *dashboard.ControllerV1
-	dashFS    fs.FS
+	gfServer       *ghttp.Server
+	cfg            *config.AppConfig
+	log            *glog.Logger
+	themePath      string
+	sched          *syncer.Scheduler
+	ctrl           *dashboard.ControllerV1
+	dashFS         fs.FS
+	lastActiveUnix atomic.Int64
 }
 
 // NewServerWithInjector constructs the HTTP Server via samber/do.
@@ -129,8 +132,16 @@ func New(
 			dashFS:    assets.DashboardFS(),
 		}
 	)
+	srv.lastActiveUnix.Store(time.Now().Unix())
 	srv.registerRoutes()
 	return srv
+}
+
+func (srv *Server) touchActive() {
+	srv.lastActiveUnix.Store(time.Now().Unix())
+	if srv.sched != nil {
+		srv.sched.TouchActive()
+	}
 }
 
 func (srv *Server) registerRoutes() {
@@ -146,7 +157,7 @@ func (srv *Server) registerRoutes() {
 
 	// Dashboard control APIs under /__dashboard bound via gf gen ctrl
 	s.Group("/__dashboard", func(group *ghttp.RouterGroup) {
-		group.Middleware(srv.rawJSONResponseMiddleware)
+		group.Middleware(srv.activityMiddleware, srv.rawJSONResponseMiddleware)
 		group.Bind(srv.ctrl)
 	})
 
@@ -168,6 +179,11 @@ func (srv *Server) registerRoutes() {
 
 	// Embedded static files and SPA fallback
 	s.BindHandler("GET:/*filepath", srv.handleEmbeddedStatic)
+}
+
+func (srv *Server) activityMiddleware(r *ghttp.Request) {
+	srv.touchActive()
+	r.Middleware.Next()
 }
 
 func (srv *Server) rawJSONResponseMiddleware(r *ghttp.Request) {
@@ -263,6 +279,9 @@ func etagMatches(headerVal, etag string) bool {
 
 func (srv *Server) handleLiveAsset(name assetKey, contentType hdrVal) ghttp.HandlerFunc {
 	return func(r *ghttp.Request) {
+		if name == assetMetaJSON {
+			srv.touchActive()
+		}
 		var (
 			latest = srv.sched.Latest()
 		)

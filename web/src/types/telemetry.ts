@@ -361,6 +361,7 @@ export interface CallRow {
   model: string;
   modelName: string;
   effort: string;
+  overviewModel?: { key: string; label: string };
   input: number | null;
   uncached: number | null;
   cached: number | null;

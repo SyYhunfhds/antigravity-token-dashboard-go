@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -110,6 +109,8 @@ type Client struct {
 	revision       string
 	cursor         string
 	lastSync       *int64
+	lastPullAt     time.Time
+	nextMeta       time.Time
 	status         string
 	groups         []map[string]string
 	supportsColors bool
@@ -117,11 +118,20 @@ type Client struct {
 	groupEpoch     int
 	sharedQuota    *aggregator.SharedQuotaState
 	peekMap        map[string]*peekEntry
-	peekFlight     map[string]chan struct{}
+	flightMap      map[string]chan struct{}
 	cachedBuckets  []hourBucket
 	convoBuckets   map[string]convoBucketCache
-	lastPostHash   string
-	lastPostAt     time.Time
+	sent           map[bucketKey]bucketVal
+	sentName       string
+	sentColor      string
+	hasColor       bool
+	sentQuota      map[string]quotaItem
+	quotaTimes     map[string]int64
+	lastFull       int64
+	lastGen        string
+	restored       bool
+	catalogVer     int
+	latestRel      int
 	forcePost      bool
 	failCount      int
 	nextRetry      time.Time
@@ -156,13 +166,12 @@ const (
 type TeamTimeCap time.Duration
 
 const (
-	TeamReqCap       TeamTimeCap = TeamTimeCap(10 * time.Second)
-	TeamIdleTTL      TeamTimeCap = TeamTimeCap(10 * time.Second)
-	TeamTLSCap       TeamTimeCap = TeamTimeCap(10 * time.Second)
-	TeamExpectCap    TeamTimeCap = TeamTimeCap(1 * time.Second)
-	TeamHeartbeatGap TeamTimeCap = TeamTimeCap(12 * time.Minute)
-	TeamBackoffBase  TeamTimeCap = TeamTimeCap(1 * time.Minute)
-	TeamBackoffMax   TeamTimeCap = TeamTimeCap(15 * time.Minute)
+	TeamReqCap      TeamTimeCap = TeamTimeCap(10 * time.Second)
+	TeamIdleTTL     TeamTimeCap = TeamTimeCap(30 * time.Second)
+	TeamTLSCap      TeamTimeCap = TeamTimeCap(10 * time.Second)
+	TeamExpectCap   TeamTimeCap = TeamTimeCap(1 * time.Second)
+	TeamBackoffBase TeamTimeCap = TeamTimeCap(1 * time.Minute)
+	TeamBackoffMax  TeamTimeCap = TeamTimeCap(15 * time.Minute)
 )
 
 type TeamShiftCap int
@@ -260,20 +269,24 @@ func NewClient(stateDir, baseURL, caPath string, disabled bool, log *glog.Logger
 	}
 
 	c := &Client{
-		log:        log,
-		stateDir:   stateDir,
-		baseURL:    baseURL,
-		disabled:   disabled,
-		httpClient: newTeamCli(tlsCfg),
-		shared:     emptySnap(),
-		status: initStatus,
+		log:            log,
+		stateDir:       stateDir,
+		baseURL:        baseURL,
+		disabled:       disabled,
+		httpClient:     newTeamCli(tlsCfg),
+		shared:         emptySnap(),
+		status:         initStatus,
+		supportsColors: true,
 		groups: []map[string]string{
 			{"id": "default", "name": "家庭组 1"},
 			{"id": "group2", "name": "家庭组 2"},
 		},
 		peekMap:      make(map[string]*peekEntry),
-		peekFlight:   make(map[string]chan struct{}),
+		flightMap:    make(map[string]chan struct{}),
 		convoBuckets: make(map[string]convoBucketCache),
+		sent:         make(map[bucketKey]bucketVal),
+		sentQuota:    make(map[string]quotaItem),
+		quotaTimes:   make(map[string]int64),
 		forcePost:    true,
 	}
 	_ = c.ensureProfile(context.Background())
@@ -316,14 +329,26 @@ func (c *Client) Reconfigure(teamEnabled bool, baseURL, caPath string) {
 		c.hasSnap = false
 		c.revision = ""
 		c.cursor = ""
+		c.lastPullAt = time.Time{}
+		c.nextMeta = time.Time{}
 		c.peekMap = make(map[string]*peekEntry)
-		c.peekFlight = make(map[string]chan struct{})
+		c.flightMap = make(map[string]chan struct{})
 		c.httpClient = newTeamCli(tlsCfg)
+		c.sent = make(map[bucketKey]bucketVal)
+		c.sentName = ""
+		c.sentColor = ""
+		c.hasColor = false
+		c.supportsColors = true
+		c.sentQuota = make(map[string]quotaItem)
+		c.quotaTimes = make(map[string]int64)
+		c.lastFull = 0
+		c.lastGen = ""
+		c.restored = false
 		c.forcePost = true
-		c.lastPostHash = ""
 		c.failCount = 0
 		c.nextRetry = time.Time{}
 	}
+	c.removeCheckpoint()
 	if c.disabled {
 		c.status = "已禁用家庭组同步"
 	} else if c.baseURL == "" {
@@ -509,7 +534,6 @@ func (c *Client) Rename(nickname string, color *string) string {
 	}
 	{
 		c.profile.Nickname = nickname
-		c.forcePost = true
 		c.failCount = 0
 		c.nextRetry = time.Time{}
 	}
@@ -547,16 +571,27 @@ func (c *Client) SetGroup(groupID string) (string, bool) {
 		c.revision = ""
 		c.cursor = ""
 		c.lastSync = nil
+		c.lastPullAt = time.Time{}
 		c.status = "正在切换家庭组…"
 		c.sharedQuota = nil
 		c.peekMap = make(map[string]*peekEntry)
+		c.sent = make(map[bucketKey]bucketVal)
+		c.sentName = ""
+		c.sentColor = ""
+		c.hasColor = false
+		c.sentQuota = make(map[string]quotaItem)
+		c.quotaTimes = make(map[string]int64)
+		c.lastFull = 0
+		c.lastGen = ""
+		c.restored = true
 		c.forcePost = true
-		c.lastPostHash = ""
-		c.lastPostAt = time.Time{}
 		c.failCount = 0
 		c.nextRetry = time.Time{}
 	}
-	_ = os.Remove(filepath.Join(c.stateDir, SharedQuotaFile))
+	{
+		c.removeCheckpoint()
+		_ = os.Remove(filepath.Join(c.stateDir, SharedQuotaFile))
+	}
 	return groupID, true
 }
 
@@ -780,61 +815,134 @@ func pruneBuckets(src []hourBucket, oldest, now int64) []hourBucket {
 	return out
 }
 
-func calcUploadDigest(
-	profile profileRecord,
-	sendColors bool,
-	buckets []hourBucket,
-	quotaBuckets map[string]map[string]any,
-) string {
+func (c *Client) acceptGenLocked(gen string) {
+	if gen != "" && c.lastGen != "" && gen != c.lastGen {
+		{
+			c.sentQuota = make(map[string]quotaItem)
+			c.quotaTimes = make(map[string]int64)
+			c.shared = emptySnap()
+			c.hasSnap = false
+			c.revision = ""
+			c.cursor = ""
+			c.lastPullAt = time.Time{}
+			c.peekMap = make(map[string]*peekEntry)
+			c.sharedQuota = nil
+			c.lastFull = 0
+			c.forcePost = true
+		}
+		{
+			c.removeCheckpoint()
+			_ = os.Remove(filepath.Join(c.stateDir, SharedQuotaFile))
+		}
+	}
+	if gen != "" {
+		c.lastGen = gen
+	}
+}
+
+func (c *Client) applyRespMetaLocked(hdr http.Header) string {
 	var (
-		h   = sha256.New()
-		sep = []byte{'|'}
+		hdrColor   = hdr.Get(string(HeaderColor))
+		hdrGroup   = hdr.Get(string(HeaderGroup))
+		hdrCatalog = hdr.Get(string(HeaderCatalog))
+		hdrRelease = hdr.Get(string(HeaderRelease))
+		hdrETag    = hdr.Get(string(HeaderETag))
 	)
-	{
-		_, _ = h.Write([]byte(profile.TeamGroup))
-		_, _ = h.Write(sep)
-		_, _ = h.Write([]byte(profile.Nickname))
-		_, _ = h.Write(sep)
-		if sendColors {
-			_, _ = h.Write([]byte(profile.Color))
+	if hdrColor != "" {
+		c.supportsColors = hdrColor == string(ValTrue)
+		if !c.supportsColors {
+			c.hasColor = false
 		}
-		_, _ = h.Write(sep)
 	}
-	for _, b := range buckets {
+	if hdrGroup != "" {
+		c.supportsGroups = hdrGroup == string(ValTrue)
+	}
+	if ver, ok := parseIntHeader(hdrCatalog); ok && ver > c.catalogVer {
+		c.catalogVer = ver
+	}
+	if rel, ok := parseIntHeader(hdrRelease); ok {
+		c.latestRel = rel
+	}
+	return parseGen(hdrETag)
+}
+
+func (c *Client) doUsagePost(
+	ctx context.Context,
+	httpCli *http.Client,
+	groupID string,
+	secret string,
+	plainJSON []byte,
+) (*http.Response, error) {
+	var (
+		bodyBytes, zipped = compressPostBody(plainJSON)
+		targetURL         = c.usageURL(groupID, "")
+	)
+	send := func(payload []byte, isGzip bool) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		{
+			req.Header.Set(string(HeaderContentType), string(ValMimeJSON))
+			req.Header.Set(string(HeaderUsage), string(ValTrue))
+			req.Header.Set(string(HeaderAuth), string(ValBearer)+secret)
+		}
+		if isGzip {
+			req.Header.Set(string(HeaderContentEnc), string(ValGzip))
+		}
+		return httpCli.Do(req)
+	}
+
+	resp, err := send(bodyBytes, zipped)
+	if err != nil {
+		return nil, err
+	}
+	if zipped && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnsupportedMediaType) {
+		drainBody(resp.Body)
+		return send(plainJSON, false)
+	}
+	return resp, nil
+}
+
+func buildUploadJSON(
+	nickname string,
+	batch []hourBucket,
+	sendColor bool,
+	color string,
+	quota map[string]quotaItem,
+	now int64,
+) ([]byte, error) {
+	var (
+		rows   = make([]any, 0, len(batch))
+		hourly = make([]any, 0, len(batch))
+	)
+	for _, b := range batch {
+		rows = append(rows, []any{b.hour, b.model, b.tokens})
 		var (
-			line = strconv.FormatInt(b.hour, 10) + "," + b.model + "," +
-				strconv.FormatInt(b.tokens, 10) + "," +
-				strconv.FormatInt(b.calls, 10) + "," +
-				strconv.FormatInt(b.input, 10) + "," +
-				strconv.FormatInt(b.cached, 10) + "," +
-				strconv.FormatInt(b.output, 10) + "," +
-				strconv.FormatInt(b.costMicro, 10) + "," +
-				strconv.FormatBool(b.hasCost) + ";"
+			costAny any
 		)
-		_, _ = h.Write([]byte(line))
-	}
-	if len(quotaBuckets) > 0 {
-		var (
-			keys = make([]string, 0, len(quotaBuckets))
-		)
-		for k := range quotaBuckets {
-			keys = append(keys, k)
+		if b.hasCost {
+			costAny = b.costMicro
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			var (
-				qb = quotaBuckets[k]
-			)
-			raw, _ := json.Marshal(qb)
-			{
-				_, _ = h.Write([]byte(k))
-				_, _ = h.Write(sep)
-				_, _ = h.Write(raw)
-				_, _ = h.Write(sep)
-			}
+		hourly = append(hourly, []any{b.hour, b.model, b.calls, b.input, b.cached, b.output, costAny})
+	}
+	var (
+		upload = map[string]any{
+			"nickname": nickname,
+			"rows":     rows,
+			"hourly":   hourly,
+		}
+	)
+	if sendColor {
+		upload["color"] = color
+	}
+	if len(quota) > 0 {
+		upload["account_quota"] = map[string]any{
+			"observed_at": now,
+			"buckets":     quota,
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	return encodeCompactNoEscape(upload)
 }
 
 func backoffDelay(failCount int) time.Duration {
@@ -856,21 +964,25 @@ func backoffDelay(failCount int) time.Duration {
 	return d
 }
 
-// Sync uploads recent hourly totals & live quota (with Bearer secret) only when changed or heartbeat is due,
-// and pulls the latest team snapshot via conditional GET with If-None-Match.
+// Sync performs background upload-only synchronization (0 GET /v1/usage).
+// It diffs local hourly buckets, profile, and live quota against persisted checkpoint state,
+// uploads only dirty changes with gzip compression (>=768 B) and plain-JSON fallback on 400/415,
+// and detects server rebuilds via 204 ETag generation.
 func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.LiveQuotaSummary, cat *catalog.Catalog) {
 	var (
-		ctx     = context.Background()
-		nowTime = time.Now()
+		ctx            = context.Background()
+		nowTime        = time.Now()
+		now            = nowTime.UTC().Unix()
+		oldest, newest = hourBounds(now)
 	)
 	c.mu.Lock()
 	if c.disabled {
-		c.status = "已禁用家庭组同步"
+		c.status = string(NoteOff)
 		c.mu.Unlock()
 		return
 	}
 	if c.baseURL == "" {
-		c.status = "未配置遥测服务端地址"
+		c.status = string(NoteNoURL)
 		c.mu.Unlock()
 		return
 	}
@@ -880,27 +992,23 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 	}
 	_ = c.ensureProfile(ctx)
 	var (
-		profile      = c.profile
-		prevRev      = c.revision
-		prevCursor   string
-		epoch        = c.groupEpoch
-		sendColors   = c.supportsColors
-		httpCli      = c.httpClient
-		lastPostHash = c.lastPostHash
-		lastPostAt   = c.lastPostAt
-		forcePost    = c.forcePost
-		prevBuckets  = c.cachedBuckets
+		profile     = c.profile
+		member      = memberIDFromSecret(profile.Secret)
+		epoch       = c.groupEpoch
+		httpCli     = c.httpClient
+		prevBuckets = c.cachedBuckets
 	)
-	if c.hasSnap {
-		prevCursor = c.cursor
+	if !c.restored {
+		c.restoreCheckpointLocked(member, profile.TeamGroup, oldest)
+		c.restored = true
+	}
+	if c.sharedQuota != nil && c.sharedQuota.UpdatedAt < oldest {
+		c.sharedQuota = nil
+		_ = os.Remove(filepath.Join(c.stateDir, SharedQuotaFile))
 	}
 	c.mu.Unlock()
 
-	defer httpCli.CloseIdleConnections()
-
 	var (
-		now    = nowTime.UTC().Unix()
-		oldest = (now/HourSeconds)*HourSeconds - (RetentionHours-1)*HourSeconds
 		buckets []hourBucket
 	)
 	if turnsByConvo != nil {
@@ -908,279 +1016,243 @@ func (c *Client) Sync(turnsByConvo map[string][]telemetry.Turn, liveQuota *rpc.L
 		if c.convoBuckets == nil {
 			c.convoBuckets = make(map[string]convoBucketCache, len(turnsByConvo))
 		}
-		buckets = aggregateBucketsIncremental(turnsByConvo, c.convoBuckets, oldest, now)
+		buckets = aggregateBucketsIncremental(turnsByConvo, c.convoBuckets, oldest, newest)
 		c.cachedBuckets = buckets
 		c.mu.Unlock()
 	} else {
-		buckets = pruneBuckets(prevBuckets, oldest, now)
+		buckets = pruneBuckets(prevBuckets, oldest, newest)
 	}
 
 	var (
-		quotaBuckets map[string]map[string]any
+		observed = make(map[bucketKey]bucketVal, len(buckets))
 	)
-	if liveQuota != nil && liveQuota.Available {
-		quotaBuckets = make(map[string]map[string]any, 4)
-		var (
-			addB = func(key string, b *rpc.QuotaBucket) {
-				if b == nil {
-					return
-				}
-				var (
-					reset = b.ResetTime
-				)
-				if b.RemainingFraction >= 1 {
-					if !strings.HasSuffix(key, "_5h") {
-						return
-					}
-					reset = ""
-				}
-				quotaBuckets[key] = map[string]any{
-					"remaining_fraction": math.Round(b.RemainingFraction*1e6) / 1e6,
-					"reset_time":         reset,
-				}
-			}
-		)
-		{
-			addB("gemini_weekly", liveQuota.GeminiWeekly)
-			addB("gemini_5h", liveQuota.Gemini5h)
-			addB("claude_weekly", liveQuota.ClaudeWeekly)
-			addB("claude_5h", liveQuota.Claude5h)
+	for _, b := range buckets {
+		observed[bucketKey{Hour: b.hour, Model: b.model}] = bucketVal{
+			Tokens:    b.tokens,
+			Calls:     b.calls,
+			Input:     b.input,
+			Cached:    b.cached,
+			Output:    b.output,
+			CostMicro: b.costMicro,
+			HasCost:   b.hasCost,
 		}
 	}
 
 	var (
-		digest   = calcUploadDigest(profile, sendColors, buckets, quotaBuckets)
-		needPost = forcePost || lastPostAt.IsZero() || digest != lastPostHash || nowTime.Sub(lastPostAt) >= time.Duration(TeamHeartbeatGap)
+		reportedQuota = collectLiveQuota(liveQuota)
 	)
 
-	// 1. Dirty-only delta / heartbeat POST /v1/usage with Bearer secret
-	if needPost {
-		var (
-			rows   = make([]any, 0, len(buckets))
-			hourly = make([]any, 0, len(buckets))
-		)
-		for _, b := range buckets {
-			rows = append(rows, []any{b.hour, b.model, b.tokens})
-			var (
-				costAny any
-			)
-			if b.hasCost {
-				costAny = b.costMicro
-			}
-			// Wire format: [hour, model, calls, input_tokens, cache_read_tokens, output_tokens, cost_micro_usd]
-			hourly = append(hourly, []any{b.hour, b.model, b.calls, b.input, b.cached, b.output, costAny})
-		}
-
-		var (
-			upload = map[string]any{
-				"nickname": profile.Nickname,
-				"rows":     rows,
-				"hourly":   hourly,
-			}
-		)
-		if sendColors {
-			upload["color"] = profile.Color
-		}
-		if len(quotaBuckets) > 0 {
-			upload["account_quota"] = map[string]any{
-				"observed_at": now,
-				"buckets":     quotaBuckets,
-			}
-		}
-
-		bodyBytes, _ := json.Marshal(upload)
-		postReq, err := http.NewRequest(http.MethodPost, c.usageURL(profile.TeamGroup, ""), bytes.NewReader(bodyBytes))
-		if err == nil {
-			{
-				postReq.Header.Set("Content-Type", "application/json")
-				postReq.Header.Set("X-Antigravity-Usage", "1")
-				postReq.Header.Set("Authorization", "Bearer "+profile.Secret)
-			}
-			resp, postErr := httpCli.Do(postReq)
-			if postErr != nil {
-				c.log.Warningf(ctx, "家庭组上报失败：%v", postErr)
-				if isTLSErr(postErr) {
-					c.recordFailure(epoch, string(NoteBadTLS), nowTime)
-				} else {
-					c.recordFailure(epoch, "共享同步失败，下轮自动重试", nowTime)
-				}
-				return
-			}
-			drainBody(resp.Body)
-			if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
-				c.mu.Lock()
-				if epoch == c.groupEpoch {
-					c.lastPostHash = digest
-					c.lastPostAt = nowTime
-					c.forcePost = false
-				}
-				c.mu.Unlock()
-			} else if resp.StatusCode >= http.StatusInternalServerError {
-				c.log.Warningf(ctx, "家庭组上报返回 HTTP %d", resp.StatusCode)
-				c.recordFailure(epoch, "共享同步失败，下轮自动重试", nowTime)
-				return
-			} else {
-				c.log.Warningf(ctx, "家庭组上报返回 HTTP %d", resp.StatusCode)
-			}
-		}
-	}
-
-	// 2. Conditional GET /v1/usage (with header-negotiated incremental cursor)
-	resp, err := c.doUsageGet(ctx, httpCli, profile.TeamGroup, prevRev, prevCursor)
-	if err != nil {
-		c.log.Warningf(ctx, "家庭组拉取失败：%v", err)
-		if isTLSErr(err) {
-			c.recordFailure(epoch, string(NoteBadTLS), nowTime)
-		} else {
-			c.recordFailure(epoch, string(NoteFail), nowTime)
-		}
+	c.mu.Lock()
+	if epoch != c.groupEpoch {
+		c.mu.Unlock()
 		return
 	}
-	if prevCursor != "" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusGone) {
-		drainBody(resp.Body)
+	var (
+		expired = false
+	)
+	for k := range c.sent {
+		if k.Hour < oldest {
+			delete(c.sent, k)
+			expired = true
+		}
+	}
+	for k, ts := range c.quotaTimes {
+		if ts < oldest {
+			{
+				delete(c.quotaTimes, k)
+				delete(c.sentQuota, k)
+				expired = true
+			}
+		}
+	}
+	var (
+		full    = c.lastFull == 0 || c.forcePost
+		changes = make([]hourBucket, 0, len(buckets))
+	)
+	for _, b := range buckets {
+		var (
+			k = bucketKey{Hour: b.hour, Model: b.model}
+			v = observed[k]
+		)
+		if full {
+			changes = append(changes, b)
+			continue
+		}
+		if prev, ok := c.sent[k]; !ok || prev != v {
+			changes = append(changes, b)
+		}
+	}
+	var (
+		quotaChanges = diffQuotaChanges(reportedQuota, c.sentQuota, c.quotaTimes, c.sharedQuota, now, full)
+		nameChanged  = profile.Nickname != c.sentName
+		sendColor    = c.supportsColors && (full || !c.hasColor || c.sentColor != profile.Color)
+		shouldUpload = full || len(changes) > 0 || nameChanged || len(quotaChanges) > 0 || sendColor
+		needSaveOnly = !shouldUpload && expired && c.lastFull > 0
+		cpOnly       uploadCheckpoint
+	)
+	if needSaveOnly {
+		cpOnly = c.buildCheckpointLocked(member, profile.TeamGroup)
+	}
+	c.mu.Unlock()
+
+	if !shouldUpload {
+		if needSaveOnly {
+			c.saveCheckpoint(cpOnly)
+		}
+		_ = cat
+		return
+	}
+
+	var (
+		batchCount = 1
+	)
+	if len(changes) > MaxBatch {
+		batchCount = (len(changes) + MaxBatch - 1) / MaxBatch
+	}
+	var (
+		postGen   string
+		colorSent = false
+	)
+	for idx := 0; idx < batchCount; idx++ {
 		c.mu.Lock()
-		if epoch == c.groupEpoch {
-			c.cursor = ""
+		if epoch != c.groupEpoch {
+			c.mu.Unlock()
+			return
 		}
 		c.mu.Unlock()
-		resp, err = c.doUsageGet(ctx, httpCli, profile.TeamGroup, "", "")
+
+		var (
+			start = idx * MaxBatch
+			end   = start + MaxBatch
+		)
+		if end > len(changes) {
+			end = len(changes)
+		}
+		var (
+			batch         = changes[start:end]
+			batchQuota    map[string]quotaItem
+			batchColor    = idx == 0 && sendColor
+		)
+		if idx == 0 {
+			batchQuota = quotaChanges
+		}
+		bodyBytes, err := buildUploadJSON(profile.Nickname, batch, batchColor, profile.Color, batchQuota, now)
 		if err != nil {
-			c.log.Warningf(ctx, "家庭组回退全量拉取失败：%v", err)
-			if isTLSErr(err) {
+			c.recordFailure(epoch, string(NoteFail), nowTime)
+			return
+		}
+
+		resp, postErr := c.doUsagePost(ctx, httpCli, profile.TeamGroup, profile.Secret, bodyBytes)
+		if postErr != nil {
+			c.log.Warningf(ctx, "家庭组上报失败：%v", postErr)
+			if isTLSErr(postErr) {
 				c.recordFailure(epoch, string(NoteBadTLS), nowTime)
 			} else {
 				c.recordFailure(epoch, string(NoteFail), nowTime)
 			}
 			return
 		}
-	}
-	defer drainBody(resp.Body)
+		if resp.StatusCode == http.StatusBadRequest && batchColor {
+			drainBody(resp.Body)
+			fallbackBytes, fbErr := buildUploadJSON(profile.Nickname, batch, false, "", batchQuota, now)
+			if fbErr != nil {
+				c.recordFailure(epoch, string(NoteFail), nowTime)
+				return
+			}
+			resp, postErr = c.doUsagePost(ctx, httpCli, profile.TeamGroup, profile.Secret, fallbackBytes)
+			if postErr != nil {
+				c.log.Warningf(ctx, "家庭组上报回退失败：%v", postErr)
+				if isTLSErr(postErr) {
+					c.recordFailure(epoch, string(NoteBadTLS), nowTime)
+				} else {
+					c.recordFailure(epoch, string(NoteFail), nowTime)
+				}
+				return
+			}
+			batchColor = false
+		}
+		drainBody(resp.Body)
 
-	var (
-		hdrCursor = strings.TrimSpace(resp.Header.Get(string(HeaderCursor)))
-		hdrMode   = resp.Header.Get(string(HeaderCursorMode))
-		hdrETag   = resp.Header.Get(string(HeaderETag))
-		hdrColor  = resp.Header.Get(string(HeaderColor))
-		hdrGroup  = resp.Header.Get(string(HeaderGroup))
-	)
-	if resp.StatusCode == http.StatusNotModified {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if epoch != c.groupEpoch {
+		if resp.StatusCode == http.StatusNotFound && profile.TeamGroup != DefaultGroupID {
+			c.mu.Lock()
+			if epoch == c.groupEpoch {
+				c.lastFull = 0
+				c.status = string(NoteBadGrp)
+			}
+			c.mu.Unlock()
 			return
 		}
-		var (
-			ts = now
-		)
-		{
-			if hdrColor == string(ValTrue) {
-				c.supportsColors = true
-			}
-			if hdrGroup == string(ValTrue) {
-				c.supportsGroups = true
-			}
-			if hdrCursor != "" {
-				c.cursor = hdrCursor
-			}
-			if hdrETag != "" {
-				c.revision = hdrETag
-			}
-			c.lastSync = &ts
-			c.status = string(NoteSynced)
-			c.failCount = 0
-			c.nextRetry = time.Time{}
-		}
-		return
-	}
-	if resp.StatusCode == http.StatusNotFound && profile.TeamGroup != DefaultGroupID {
-		c.mu.Lock()
-		if epoch == c.groupEpoch {
-			c.status = string(NoteBadGrp)
-		}
-		c.mu.Unlock()
-		return
-	}
-	if resp.StatusCode != http.StatusOK {
-		c.log.Warningf(ctx, "家庭组拉取返回 HTTP %d", resp.StatusCode)
-		c.mu.Lock()
-		if epoch == c.groupEpoch {
-			c.status = string(NoteFail)
+		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+			c.log.Warningf(ctx, "家庭组上报返回 HTTP %d", resp.StatusCode)
 			if resp.StatusCode >= http.StatusInternalServerError {
-				c.failCount++
-				c.nextRetry = nowTime.Add(backoffDelay(c.failCount))
+				c.recordFailure(epoch, string(NoteFail), nowTime)
+			} else {
+				c.mu.Lock()
+				if epoch == c.groupEpoch {
+					c.status = string(NoteFail)
+				}
+				c.mu.Unlock()
+			}
+			return
+		}
+
+		c.mu.Lock()
+		if epoch != c.groupEpoch {
+			c.mu.Unlock()
+			return
+		}
+		if g := c.applyRespMetaLocked(resp.Header); g != "" {
+			postGen = g
+		}
+		if batchColor && c.supportsColors {
+			colorSent = true
+		}
+		if len(batchQuota) > 0 {
+			for k, v := range batchQuota {
+				c.sentQuota[k] = v
+				c.quotaTimes[k] = now
 			}
 		}
 		c.mu.Unlock()
-		return
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(MaxPeekBytes)))
-	if err != nil {
-		c.mu.Lock()
-		if epoch == c.groupEpoch {
-			c.status = string(NoteFail)
-		}
-		c.mu.Unlock()
-		return
-	}
-	var (
-		snap wireSnap
-	)
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		c.mu.Lock()
-		if epoch == c.groupEpoch {
-			c.status = string(NoteFail)
-		}
-		c.mu.Unlock()
-		return
 	}
 
 	var (
-		nextGrps = parseWireGroups(snap.Groups)
+		saveCP bool
+		cp     uploadCheckpoint
 	)
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if epoch != c.groupEpoch {
+		c.mu.Unlock()
 		return
 	}
 	var (
-		delta  = isDeltaResp(hdrMode, snap, c.hasSnap)
-		parsed = applySnap(c.shared, snap, delta)
-		ts     = now
+		ts = now
 	)
 	{
-		if hdrColor == string(ValTrue) {
-			c.supportsColors = true
+		c.sent = observed
+		c.sentName = profile.Nickname
+		if colorSent {
+			c.sentColor = profile.Color
+			c.hasColor = true
 		}
-		if hdrGroup == string(ValTrue) {
-			c.supportsGroups = true
-		}
-		if len(nextGrps) > 0 {
-			c.groups = nextGrps
-		}
-		c.shared = parsed
-		c.hasSnap = true
-		c.cursor = hdrCursor
-		c.failCount = 0
-		c.nextRetry = time.Time{}
 		c.lastSync = &ts
 		c.status = string(NoteSynced)
-	}
-	if hdrETag != "" {
-		c.revision = hdrETag
-	} else {
-		c.revision = fmt.Sprintf("rev-%d", now)
-	}
-
-	if len(snap.AccountQuota) > 0 {
-		var (
-			sq aggregator.SharedQuotaState
-		)
-		if json.Unmarshal(snap.AccountQuota, &sq) == nil && len(sq.Buckets) > 0 {
-			c.sharedQuota = &sq
-			_ = os.MkdirAll(c.stateDir, 0o755)
-			_ = os.WriteFile(filepath.Join(c.stateDir, SharedQuotaFile), snap.AccountQuota, 0o644)
+		c.failCount = 0
+		c.nextRetry = time.Time{}
+		c.forcePost = false
+		if full {
+			c.lastFull = now
 		}
+		c.acceptGenLocked(postGen)
+	}
+	if c.lastFull > 0 {
+		saveCP = true
+		cp = c.buildCheckpointLocked(member, profile.TeamGroup)
+	}
+	c.mu.Unlock()
+
+	if saveCP {
+		c.saveCheckpoint(cp)
 	}
 	_ = cat
 }

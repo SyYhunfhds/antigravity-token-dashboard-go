@@ -36,6 +36,10 @@ public final class AndroidBridge {
         }
     }
 
+    public void setPaused(boolean paused) {
+        client.setPaused(paused);
+    }
+
     public void shutdown() {
         executor.shutdownNow();
     }

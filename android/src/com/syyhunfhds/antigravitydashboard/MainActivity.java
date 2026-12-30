@@ -33,6 +33,7 @@ public final class MainActivity extends Activity {
     private TeamHttpClient teamClient;
     private AndroidBridge bridge;
     private AssetInterceptor interceptor;
+    private boolean hasPausedOnce = false;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -113,6 +114,37 @@ public final class MainActivity extends Activity {
 
         captureIntentBundle(getIntent(), false);
         webView.loadUrl(AssetInterceptor.START_URL);
+    }
+
+    @Override
+    protected void onPause() {
+        hasPausedOnce = true;
+        if (bridge != null) {
+            bridge.setPaused(true);
+        } else if (teamClient != null) {
+            teamClient.setPaused(true);
+        }
+        if (webView != null) {
+            webView.onPause();
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (bridge != null) {
+            bridge.setPaused(false);
+        } else if (teamClient != null) {
+            teamClient.setPaused(false);
+        }
+        if (webView != null) {
+            webView.onResume();
+            if (hasPausedOnce) {
+                hasPausedOnce = false;
+                dispatchResumeToJs();
+            }
+        }
     }
 
     @Override
@@ -211,6 +243,25 @@ public final class MainActivity extends Activity {
         if (webView == null || uri == null || uri.isEmpty()) return;
         String js = "window.dispatchEvent(new CustomEvent('ag-android-bundle', { detail: "
                 + MiniJson.quote(uri) + " }));";
-        webView.post(() -> webView.evaluateJavascript(js, null));
+        webView.post(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(js, null);
+            }
+        });
+    }
+
+    private void dispatchResumeToJs() {
+        if (webView == null) return;
+        String js = "(function(){try{"
+                + "window.dispatchEvent(new CustomEvent('ag-android-resume'));"
+                + "if(typeof document!=='undefined'&&!document.hidden){"
+                + "document.dispatchEvent(new Event('visibilitychange'));"
+                + "}"
+                + "}catch(e){}})();";
+        webView.post(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(js, null);
+            }
+        });
     }
 }

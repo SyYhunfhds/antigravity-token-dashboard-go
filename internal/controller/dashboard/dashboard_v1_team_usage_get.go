@@ -85,8 +85,15 @@ func (c *ControllerV1) TeamUsageGet(ctx context.Context, req *v1.TeamUsageGetReq
 	}
 
 	var (
-		force = FlagVal(strings.TrimSpace(req.Force)) == FlagOn
-		view  = c.teamCli.ViewGroup(ctx, groupID, req.Revision, force)
+		pull = team.PullStale
+	)
+	if FlagVal(strings.TrimSpace(req.Local)) == FlagOn {
+		pull = team.PullLocal
+	} else if FlagVal(strings.TrimSpace(req.Force)) == FlagOn {
+		pull = team.PullForce
+	}
+	var (
+		view = c.teamCli.ViewGroup(ctx, groupID, req.Revision, pull)
 	)
 	return toTeamRes(view), nil
 }

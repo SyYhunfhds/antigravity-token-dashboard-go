@@ -149,10 +149,17 @@ export async function getSyncStatus(): Promise<SyncState | null> {
   }
 }
 
+const TEAM_QUERY_GROUP = 'group';
+const TEAM_QUERY_REVISION = 'revision';
+const TEAM_QUERY_FORCE = 'force';
+const TEAM_QUERY_LOCAL = 'local';
+const TEAM_QUERY_FLAG_ON = '1';
+
 export async function getTeamUsage(
   revision?: string,
   group?: string,
   force = false,
+  local = false,
 ): Promise<{ status: number; data: TeamUsagePayload | null }> {
   if (isAndroidApp()) {
     return androidInvoke<{ status: number; data: TeamUsagePayload | null }>('get_team_usage', {
@@ -162,9 +169,10 @@ export async function getTeamUsage(
     });
   }
   const params = new URLSearchParams();
-  if (group) params.set('group', group);
-  if (revision) params.set('revision', revision);
-  if (force) params.set('force', '1');
+  if (local) params.set(TEAM_QUERY_LOCAL, TEAM_QUERY_FLAG_ON);
+  if (group) params.set(TEAM_QUERY_GROUP, group);
+  if (revision && !local) params.set(TEAM_QUERY_REVISION, revision);
+  if (force) params.set(TEAM_QUERY_FORCE, TEAM_QUERY_FLAG_ON);
   const query = params.toString() ? `?${params.toString()}` : '';
   const res = await fetch(`/__dashboard/team-usage${query}`, {
     method: 'GET',

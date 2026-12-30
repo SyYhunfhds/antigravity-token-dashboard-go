@@ -53,7 +53,7 @@ interface OverviewTabProps {
   dark: boolean;
   currency: CurrencyMode;
   gbpRate: number;
-  now: number;
+  now?: number;
   androidMode?: boolean;
   onImportBundle?: (uri: string) => Promise<void>;
   onGoToSettings?: () => void;
@@ -113,12 +113,23 @@ export function OverviewTab({
   );
   const [customDates, setCustomDates] = usePersistedState<{ start: string; end: string }>(
     `${PREF_PREFIX}overview_custom_dates`,
-    () => ({
-      start: formatLocalDate(now - 86_400_000),
-      end: formatLocalDate(now),
-    }),
+    () => {
+      const initNow = now ?? Date.now();
+      return {
+        start: formatLocalDate(initNow - 86_400_000),
+        end: formatLocalDate(initNow),
+      };
+    },
     isCustomDatePair,
   );
+  const [visibilityTick, setVisibilityTick] = useState(0);
+  useEffect(() => {
+    const onVisibility = () => {
+      if (!document.hidden) setVisibilityTick((t) => t + 1);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
   const [grain, setGrain] = usePersistedState<OverviewGrain>(
     `${PREF_PREFIX}overview_grain`,
     'hour',
@@ -208,24 +219,29 @@ export function OverviewTab({
     return teamUsage;
   }, [isAllGroups, activeViewedGroup, teamSnapshots, teamUsage]);
 
+  const effectiveNow = useMemo(
+    () => now ?? Date.now(),
+    [now, data, teamUsage, teamSnapshots, range, grain, scope, customDates.start, customDates.end, visibilityTick],
+  );
+
   const computed = useMemo(() => {
     const win =
       range === 'cycle' && family && isPeeking
-        ? familyCycleBounds(now, {
+        ? familyCycleBounds(effectiveNow, {
             isAllGroups,
             activeGroup: activeViewedGroup,
             teamUsage,
             teamSnapshots,
           })
-        : overviewWindowBounds(range, now, data, customDates);
+        : overviewWindowBounds(range, effectiveNow, data, customDates);
 
     const tracks = win.tracks ? Object.values(win.tracks).filter((t) => t.confirmed) : null;
     const cycleSlack = family ? 0 : USAGE_CYCLE_SLACK_MS;
     const start =
       tracks && tracks.length > 0
         ? Math.min(...tracks.map((t) => t.start)) - cycleSlack
-        : win.start ?? now - 86_400_000;
-    const end = tracks ? now : Math.min(now, win.end ?? now);
+        : win.start ?? effectiveNow - 86_400_000;
+    const end = tracks ? effectiveNow : Math.min(effectiveNow, win.end ?? effectiveNow);
     if (!tracks) win.end = end;
 
     // P1.7: Never disable 按小时
@@ -274,7 +290,7 @@ export function OverviewTab({
     }
 
     if (family) {
-      const fam = aggregateFamilyOverview(teamUsage, teamEnabled, data, start, end, effectiveGrain, now, win, {
+      const fam = aggregateFamilyOverview(teamUsage, teamEnabled, data, start, end, effectiveGrain, effectiveNow, win, {
         isAllGroups,
         activeGroup: activeViewedGroup,
         teamSnapshots,
@@ -356,7 +372,7 @@ export function OverviewTab({
     activeGroupSnapshot,
     teamGroups,
     teamSnapshots,
-    now,
+    effectiveNow,
     data,
     turnsStore,
     turnsLoading,

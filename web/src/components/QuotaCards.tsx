@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Clock, RotateCcw } from 'lucide-react';
 import type { CurrencyMode, OverviewScope, QuotaTrack, QuotasData, TeamUsagePayload } from '../types/telemetry';
 import { formatCompactNumber, formatMoneyFixed, formatShortStamp } from '../lib/format';
@@ -8,7 +9,7 @@ interface QuotaCardsProps {
   quotas?: QuotasData;
   currency: CurrencyMode;
   gbpRate: number;
-  now: number;
+  now?: number;
   scope?: OverviewScope;
   teamUsage?: TeamUsagePayload | null;
   activeGroup?: string;
@@ -31,6 +32,26 @@ const MINUTES_PER_DAY = 1440;
 const PACE_EVEN_THRESHOLD_MIN = 4 * MINUTES_PER_HOUR;
 const PACE_STRONG_THRESHOLD_MIN = 12 * MINUTES_PER_HOUR;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const QUOTA_CLOCK_INTERVAL_MS = 60_000;
+
+function useVisibleClock(enabled: boolean, intervalMs: number): number {
+  const [clockNow, setClockNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!enabled) return;
+    const syncClock = () => {
+      if (!document.hidden) setClockNow(Date.now());
+    };
+    const timer = setInterval(syncClock, intervalMs);
+    document.addEventListener('visibilitychange', syncClock);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', syncClock);
+    };
+  }, [enabled, intervalMs]);
+
+  return clockNow;
+}
 
 function quotaRemainingText(ms: number): string {
   const minutes = Math.max(0, Math.ceil(ms / 60_000));
@@ -348,6 +369,8 @@ export function QuotaCards({
   isPeeking = false,
   isAllGroups = false,
 }: QuotaCardsProps) {
+  const localNow = useVisibleClock(now === undefined, QUOTA_CLOCK_INTERVAL_MS);
+  const effectiveNow = now ?? localNow;
   const baseGemini = quotas?.providers?.gemini?.weekly || quotas?.weekly_cycle || quotas?.rolling_1w || {};
   const baseClaude = quotas?.providers?.claude_gpt?.weekly || {};
 
@@ -368,8 +391,8 @@ export function QuotaCards({
     const targetGroup = activeGroup || teamUsage?.group || '';
     const groupName = teamUsage?.groups?.find((g) => g.id === targetGroup)?.name || targetGroup;
     headingMeta = groupName ? `${groupName} · 本周期` : '本周期';
-    geminiQuota = buildPeekQuota(baseGemini, 'gemini_weekly', teamUsage, targetGroup, now);
-    claudeQuota = buildPeekQuota(baseClaude, 'claude_weekly', teamUsage, targetGroup, now);
+    geminiQuota = buildPeekQuota(baseGemini, 'gemini_weekly', teamUsage, targetGroup, effectiveNow);
+    claudeQuota = buildPeekQuota(baseClaude, 'claude_weekly', teamUsage, targetGroup, effectiveNow);
   }
 
   return (
@@ -381,7 +404,7 @@ export function QuotaCards({
         quota={geminiQuota}
         currency={currency}
         gbpRate={gbpRate}
-        now={now}
+        now={effectiveNow}
       />
       <SingleQuotaCard
         heading="CLAUDE & GPT"
@@ -390,7 +413,7 @@ export function QuotaCards({
         quota={claudeQuota}
         currency={currency}
         gbpRate={gbpRate}
-        now={now}
+        now={effectiveNow}
       />
     </section>
   );

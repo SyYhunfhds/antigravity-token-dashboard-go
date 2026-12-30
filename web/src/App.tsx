@@ -92,10 +92,27 @@ const ANDROID_NAV_ITEMS: { id: TabId; domId: string; hash: string; label: string
 ];
 
 const VISIBILITY_AUTO_SYNC_THROTTLE_MS = 45_000;
+const META_POLL_INTERVAL_MS = 5_000;
+const TEAM_POLL_INTERVAL_MS = 15_000;
 const UPDATE_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 const UPDATE_BUSY_POLL_MS = 500;
 const RESTART_INITIAL_WAIT_MS = 1500;
 const RESTART_PROBE_INTERVAL_MS = 1000;
+
+interface RefreshTeamOptions {
+  overrideGroup?: string;
+  force?: boolean;
+  switching?: boolean;
+  local?: boolean;
+}
+
+function dataRequiresExternalTurns(d: TelemetryData | null): boolean {
+  if (!d) return false;
+  return Boolean(
+    d.turns_revision ||
+      (d.conversations?.length && d.conversations.every((c) => !c.turns?.length)),
+  );
+}
 
 function parseRouteFromHash(rawHash: string): { tab: TabId; subTab?: UsageSubTab } | null {
   const slug = rawHash.replace(/^#\/?/, '').split('/')[0].trim().toLowerCase();
@@ -283,18 +300,43 @@ export function App() {
   const [updateApplying, setUpdateApplying] = useState(false);
   const [updateAttempted, setUpdateAttempted] = useState(false);
   const [overflowOpen, setOverflowOpen] = useState(false);
-  const [now, setNow] = useState<number>(() => Date.now());
+  const [visibilityTick, setVisibilityTick] = useState(0);
 
   const overflowRef = useRef<HTMLDivElement>(null);
   const lastShaRef = useRef<string | null>(null);
   const lastRevisionRef = useRef<string | number | null>(null);
+  const lastGeneratedAtRef = useRef<string | null>(null);
+  const hasDataRef = useRef(false);
+  const loadedTurnsRevRef = useRef<string | null>(null);
+  const turnsInFlightRevRef = useRef<string | null>(null);
+  const failedTurnsRevRef = useRef<string | null>(null);
   const teamRevMapRef = useRef<Map<string, string>>(new Map());
   const teamUsageRef = useRef<TeamUsagePayload | null>(null);
   const teamSnapshotsRef = useRef<Map<string, TeamUsagePayload>>(new Map());
   const teamInFlightCountRef = useRef(0);
-  const prefetchBusyRef = useRef<string | null>(null);
+  const teamRequestSeqRef = useRef(0);
+  const teamMountedRef = useRef(false);
   const lastAutoSyncRef = useRef<number>(0);
 
+  const needsTurns =
+    !androidMode &&
+    (activeTab === 'usage' ||
+      (activeTab === 'overview' && effectiveScope === 'personal') ||
+      inspectedConvo !== null);
+  const isFamilyOverviewVisible = androidMode
+    ? activeTab === 'overview'
+    : activeTab === 'overview' && effectiveScope === 'family';
+
+  const activeTabRef = useRef<TabId>(activeTab);
+  const effectiveScopeRef = useRef<OverviewScope>(effectiveScope);
+  const peekGroupRef = useRef<string>(peekGroup);
+  const needsTurnsRef = useRef<boolean>(needsTurns);
+
+  activeTabRef.current = activeTab;
+  effectiveScopeRef.current = effectiveScope;
+  peekGroupRef.current = peekGroup;
+  needsTurnsRef.current = needsTurns;
+  hasDataRef.current = data !== null;
   teamUsageRef.current = teamUsage;
   teamSnapshotsRef.current = teamSnapshots;
 
@@ -409,30 +451,70 @@ export function App() {
     writeStored<PersistedUsageFilters>(`${PREF_PREFIX}usage_filters`, persistable);
   }, [usageFilters]);
 
-  // Load full telemetry payload + turns (with P0.5 swarm normalization)
-  const loadFullTelemetry = useCallback(async () => {
-    const [latestMeta, latestData] = await Promise.all([fetchMeta(), fetchTelemetryData()]);
-    if (latestMeta) {
-      setMeta(latestMeta);
-      lastShaRef.current = latestMeta.payload_sha1 ?? null;
-      lastRevisionRef.current = latestMeta.revision ?? null;
-    }
-    if (latestData) {
-      normalizeSwarmWorkspaces(latestData);
-      setData(latestData);
-      if (
-        latestData.turns_revision ||
-        (latestData.conversations?.length && latestData.conversations.every((c) => !c.turns?.length))
-      ) {
-        setTurnsLoading(true);
-        setTurnsError(false);
-        const loadedTurns = await fetchTurnsData(latestData.turns_revision);
-        setTurnsLoading(false);
-        if (loadedTurns) setTurnsStore(loadedTurns);
-        else setTurnsError(true);
+  const ensureTurnsLoaded = useCallback(
+    async (targetData: TelemetryData | null, force = false) => {
+      if (androidMode || !targetData || !dataRequiresExternalTurns(targetData)) return;
+      const revKey =
+        targetData.turns_revision || lastShaRef.current || String(lastRevisionRef.current ?? 'initial');
+      if (!force) {
+        if (
+          loadedTurnsRevRef.current === revKey ||
+          turnsInFlightRevRef.current === revKey ||
+          failedTurnsRevRef.current === revKey
+        ) {
+          return;
+        }
       }
+      turnsInFlightRevRef.current = revKey;
+      failedTurnsRevRef.current = null;
+      setTurnsLoading(true);
+      setTurnsError(false);
+      const loadedTurns = await fetchTurnsData(targetData.turns_revision);
+      if (turnsInFlightRevRef.current !== revKey) return;
+      turnsInFlightRevRef.current = null;
+      setTurnsLoading(false);
+      if (loadedTurns) {
+        loadedTurnsRevRef.current = revKey;
+        setTurnsStore(loadedTurns);
+      } else {
+        failedTurnsRevRef.current = revKey;
+        setTurnsError(true);
+      }
+    },
+    [androidMode],
+  );
+
+  // Lazily load turns.json as soon as personal overview / usage tab / turn inspector needs it
+  useEffect(() => {
+    if (needsTurns && data) {
+      void ensureTurnsLoaded(data);
     }
-  }, []);
+  }, [needsTurns, data, ensureTurnsLoaded]);
+
+  // Load lightweight telemetry payload (with P0.5 swarm normalization) and defer turns.json when unneeded
+  const loadFullTelemetry = useCallback(
+    async (forceTurns = false) => {
+      const [latestMeta, latestData] = await Promise.all([fetchMeta(), fetchTelemetryData()]);
+      if (latestMeta) {
+        const metaChanged =
+          latestMeta.payload_sha1 !== lastShaRef.current ||
+          latestMeta.revision !== lastRevisionRef.current ||
+          (latestMeta.generated_at ?? null) !== lastGeneratedAtRef.current;
+        lastShaRef.current = latestMeta.payload_sha1 ?? null;
+        lastRevisionRef.current = latestMeta.revision ?? null;
+        lastGeneratedAtRef.current = latestMeta.generated_at ?? null;
+        if (metaChanged) setMeta(latestMeta);
+      }
+      if (latestData) {
+        normalizeSwarmWorkspaces(latestData);
+        setData(latestData);
+        if (needsTurnsRef.current) {
+          await ensureTurnsLoaded(latestData, forceTurns);
+        }
+      }
+    },
+    [ensureTurnsLoaded],
+  );
 
   const mergeTeamPayload = useCallback(
     (prev: TeamUsagePayload | null, incoming: TeamUsagePayload): TeamUsagePayload => {
@@ -465,55 +547,57 @@ export function App() {
     });
   }, []);
 
-  const warmAlternateGroup = useCallback(
-    async (baseUsage: TeamUsagePayload, activeGroup: string) => {
-      if (document.hidden || !teamEnabled || stopped || prefetchBusyRef.current) return;
-      const groups = baseUsage.groups ?? [];
-      if (groups.length < 2) return;
-      const ownGroup = baseUsage.own_group || baseUsage.group || groups[0]?.id || '';
-      const target =
-        groups.find((g) => g.id === ownGroup && g.id !== activeGroup && !teamSnapshotsRef.current.has(g.id)) ||
-        groups.find((g) => g.id !== activeGroup && !teamSnapshotsRef.current.has(g.id));
-      if (!target) return;
-
-      prefetchBusyRef.current = target.id;
-      try {
-        const res = await getTeamUsage(undefined, target.id === ownGroup ? undefined : target.id, false);
-        if (res.data) {
-          const merged = mergeTeamPayload(teamSnapshotsRef.current.get(target.id) ?? null, res.data);
-          rememberSnapshot(merged);
-        }
-      } catch {
-        // ignore prefetch errors
-      } finally {
-        if (prefetchBusyRef.current === target.id) prefetchBusyRef.current = null;
-      }
-    },
-    [teamEnabled, stopped, mergeTeamPayload, rememberSnapshot],
-  );
-
   const refreshTeamUsage = useCallback(
-    async (overrideGroup?: string, force = false) => {
+    async (options?: RefreshTeamOptions) => {
       if (!teamEnabled || stopped) return;
-      const targetGroup = overrideGroup !== undefined ? overrideGroup : peekGroup;
+      const force = Boolean(options?.force);
+      const switching = Boolean(options?.switching);
+      if (document.hidden && !force) return;
+
+      const familyVisible = androidMode
+        ? activeTabRef.current === 'overview'
+        : activeTabRef.current === 'overview' && effectiveScopeRef.current === 'family';
+      const localOnly = !androidMode && (Boolean(options?.local) || !familyVisible);
+
+      if (
+        !androidMode &&
+        localOnly &&
+        teamUsageRef.current &&
+        !force &&
+        !switching &&
+        !options?.local &&
+        activeTabRef.current !== 'settings'
+      ) {
+        return;
+      }
+      if (teamInFlightCountRef.current > 0 && !force && !switching) return;
+
+      const targetGroup = localOnly
+        ? ''
+        : options?.overrideGroup !== undefined
+          ? options.overrideGroup
+          : peekGroupRef.current;
       const curUsage = teamUsageRef.current;
       const groups = curUsage?.groups ?? [];
       const ownGroup = curUsage?.own_group || curUsage?.group || groups[0]?.id || '';
+      const seq = ++teamRequestSeqRef.current;
+      let shouldFollowAllGroups = false;
 
       teamInFlightCountRef.current += 1;
       setTeamInFlight(true);
       try {
         // P0.1: All-groups mode fetches every group in parallel
-        if (targetGroup === TEAM_ALL_GROUPS_ID && groups.length > 1) {
+        if (!localOnly && targetGroup === TEAM_ALL_GROUPS_ID && groups.length > 1) {
           try {
             const results = await Promise.all(
               groups.map(async (g) => {
                 const rev = force ? undefined : teamRevMapRef.current.get(g.id);
                 const queryGroup = g.id === ownGroup ? undefined : g.id;
-                const res = await getTeamUsage(rev, queryGroup, force);
+                const res = await getTeamUsage(rev, queryGroup, force, false);
                 return { group: g, res };
               }),
             );
+            if (seq !== teamRequestSeqRef.current) return;
             if (results.some((r) => r.res.status === 404)) {
               setTeamEnabled(false);
               return;
@@ -535,10 +619,17 @@ export function App() {
         }
 
         try {
-          const effectiveKey = targetGroup || ownGroup || '__own__';
-          const knownRev = force ? undefined : teamRevMapRef.current.get(effectiveKey);
-          const queryGroup = targetGroup && targetGroup !== ownGroup ? targetGroup : undefined;
-          const res = await getTeamUsage(knownRev, queryGroup, force);
+          const isUnresolvedAll = !localOnly && targetGroup === TEAM_ALL_GROUPS_ID;
+          const effectiveKey = isUnresolvedAll ? ownGroup || '__own__' : targetGroup || ownGroup || '__own__';
+          const knownRev = localOnly || force ? undefined : teamRevMapRef.current.get(effectiveKey);
+          const queryGroup =
+            localOnly || isUnresolvedAll
+              ? undefined
+              : targetGroup && targetGroup !== ownGroup
+                ? targetGroup
+                : undefined;
+          const res = await getTeamUsage(knownRev, queryGroup, force, localOnly);
+          if (seq !== teamRequestSeqRef.current) return;
           if (res.status === 304) return;
           if (res.status === 404) {
             setTeamEnabled(false);
@@ -553,7 +644,9 @@ export function App() {
             }
             setTeamUsage(merged);
             rememberSnapshot(merged);
-            void warmAlternateGroup(merged, groupKey);
+            if (isUnresolvedAll && merged.groups && merged.groups.length > 1) {
+              shouldFollowAllGroups = true;
+            }
           }
         } catch {
           setTeamUsage((prev) => (prev ? { ...prev, status: '本机后台连接失败，显示上次同步的数据' } : prev));
@@ -562,8 +655,12 @@ export function App() {
         teamInFlightCountRef.current = Math.max(0, teamInFlightCountRef.current - 1);
         setTeamInFlight(teamInFlightCountRef.current > 0);
       }
+
+      if (shouldFollowAllGroups && !document.hidden) {
+        void refreshTeamUsage({ overrideGroup: TEAM_ALL_GROUPS_ID, force, switching: true });
+      }
     },
-    [teamEnabled, stopped, peekGroup, mergeTeamPayload, rememberSnapshot, warmAlternateGroup],
+    [androidMode, teamEnabled, stopped, mergeTeamPayload, rememberSnapshot],
   );
 
   const handlePeekGroupChange = useCallback(
@@ -578,10 +675,29 @@ export function App() {
           setTeamUsage(teamSnapshotsRef.current.get(own)!);
         }
       }
-      void refreshTeamUsage(nextGroup, false);
     },
-    [setPeekGroup, refreshTeamUsage],
+    [setPeekGroup],
   );
+
+  // On-demand team usage refresh when entering family overview, switching peekGroup, or opening settings
+  useEffect(() => {
+    if (!teamMountedRef.current) {
+      teamMountedRef.current = true;
+      return;
+    }
+    if (!teamEnabled || stopped) return;
+    if (androidMode) {
+      if (activeTab === 'overview') {
+        void refreshTeamUsage({ overrideGroup: peekGroup, switching: true });
+      }
+      return;
+    }
+    if (activeTab === 'overview' && effectiveScope === 'family') {
+      void refreshTeamUsage({ overrideGroup: peekGroup, switching: true });
+    } else if (activeTab === 'settings' && !teamUsageRef.current) {
+      void refreshTeamUsage({ local: true, switching: true });
+    }
+  }, [androidMode, activeTab, effectiveScope, peekGroup, teamEnabled, stopped, refreshTeamUsage]);
 
   const handleImportAndroidBundle = useCallback(
     async (uri: string) => {
@@ -602,7 +718,7 @@ export function App() {
         });
         setTimeout(() => setBundleToast(null), 4500);
         setTimeout(() => {
-          void refreshTeamUsage('', true);
+          void refreshTeamUsage({ overrideGroup: '', force: true });
         }, 120);
       } catch (err) {
         setBundleToast({
@@ -625,7 +741,7 @@ export function App() {
           const enabled = Boolean(res.settings.telemetry.team_url?.trim());
           setTeamEnabled(enabled);
           if (enabled) {
-            void refreshTeamUsage(undefined, true);
+            void refreshTeamUsage({ force: true });
           }
         })
         .catch(() => setTeamEnabled(false));
@@ -668,32 +784,30 @@ export function App() {
     return () => window.removeEventListener('ag-android-bundle', onBundle);
   }, [androidMode, handleImportAndroidBundle]);
 
-  // 5s polling for meta.json changes + sync status + minute clock tick (paused while hidden)
+  // 5s polling for meta.json changes + sync status (paused while hidden; no clock state tick)
   useEffect(() => {
-    if (stopped) return;
-    if (androidMode) {
-      const timer = setInterval(() => {
-        if (!document.hidden) setNow(Date.now());
-      }, 30_000);
-      return () => clearInterval(timer);
-    }
+    if (stopped || androidMode) return;
     const timer = setInterval(async () => {
       if (document.hidden) return;
-      setNow(Date.now());
       const latestMeta = await fetchMeta();
       if (latestMeta) {
-        setMeta(latestMeta);
         const shaChanged = Boolean(latestMeta.payload_sha1 && latestMeta.payload_sha1 !== lastShaRef.current);
         const revChanged = Boolean(latestMeta.revision != null && latestMeta.revision !== lastRevisionRef.current);
-        if (shaChanged || revChanged || !data) {
+        const genChanged = (latestMeta.generated_at ?? null) !== lastGeneratedAtRef.current;
+        if (shaChanged || revChanged || genChanged) {
+          lastGeneratedAtRef.current = latestMeta.generated_at ?? null;
+          setMeta(latestMeta);
+        }
+        if (shaChanged || revChanged || !hasDataRef.current) {
           lastShaRef.current = latestMeta.payload_sha1 ?? null;
           lastRevisionRef.current = latestMeta.revision ?? null;
           const freshData = await fetchTelemetryData();
           if (freshData) {
             normalizeSwarmWorkspaces(freshData);
             setData(freshData);
-            const freshTurns = await fetchTurnsData(freshData.turns_revision);
-            if (freshTurns) setTurnsStore(freshTurns);
+            if (needsTurnsRef.current) {
+              void ensureTurnsLoaded(freshData);
+            }
           }
         }
       }
@@ -704,19 +818,18 @@ export function App() {
           setUploading(Boolean(st.uploading));
         }
       }
-    }, 5000);
+    }, META_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [androidMode, stopped, data]);
+  }, [androidMode, stopped, ensureTurnsLoaded]);
 
-  // Family team-usage polling (paused while hidden)
+  // Family team-usage polling (only while viewing family overview and tab is visible)
   useEffect(() => {
-    if (!teamEnabled || stopped) return;
-    const interval = androidMode ? 15000 : effectiveScope === 'family' ? 5000 : 15000;
+    if (!teamEnabled || stopped || !isFamilyOverviewVisible) return;
     const timer = setInterval(() => {
       if (!document.hidden) void refreshTeamUsage();
-    }, interval);
+    }, TEAM_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [androidMode, teamEnabled, stopped, effectiveScope, refreshTeamUsage]);
+  }, [teamEnabled, stopped, isFamilyOverviewVisible, refreshTeamUsage]);
 
   // Periodic update status refresh (every 10 min while visible)
   useEffect(() => {
@@ -769,13 +882,17 @@ export function App() {
     if (stopped) return;
     const onVisibility = () => {
       if (document.hidden) return;
-      setNow(Date.now());
+      setVisibilityTick((t) => t + 1);
       if (androidMode) {
-        if (teamEnabled) void refreshTeamUsage();
+        if (teamEnabled && activeTabRef.current === 'overview') {
+          void refreshTeamUsage({ switching: true });
+        }
         return;
       }
       void loadFullTelemetry();
-      if (teamEnabled) void refreshTeamUsage();
+      if (teamEnabled && activeTabRef.current === 'overview' && effectiveScopeRef.current === 'family') {
+        void refreshTeamUsage({ switching: true });
+      }
       if (isLocalLiveHost()) {
         void getUpdateStatus().then((st) => st && setUpdateInfo(st));
         const elapsed = Date.now() - lastAutoSyncRef.current;
@@ -821,7 +938,7 @@ export function App() {
       }
       setSyncing(true);
       try {
-        await refreshTeamUsage(undefined, true);
+        await refreshTeamUsage({ force: true });
       } finally {
         setSyncing(false);
       }
@@ -829,9 +946,9 @@ export function App() {
     }
     setSyncing(true);
     const st = await triggerSync(true);
-    await loadFullTelemetry();
-    if (overviewScope === 'family' || teamEnabled) {
-      await refreshTeamUsage(undefined, true);
+    await loadFullTelemetry(true);
+    if (activeTab === 'overview' && effectiveScope === 'family' && teamEnabled) {
+      await refreshTeamUsage({ force: true });
     }
     if (st) {
       setUploading(Boolean(st.uploading));
@@ -879,7 +996,7 @@ export function App() {
       rememberSnapshot(merged);
       setTeamGroupStatus(`已切换到 ${groupName}`);
       setTimeout(() => {
-        void refreshTeamUsage('', true);
+        void refreshTeamUsage({ overrideGroup: '', force: true });
         void loadFullTelemetry();
       }, 800);
     } catch {
@@ -993,19 +1110,24 @@ export function App() {
   }, [allCallRows.length, workspaceOptions, modelOptions]);
 
   const usageWin = useMemo(
-    () => usageWindowBounds(usageFilters.range, now, data, { start: usageFilters.startDate, end: usageFilters.endDate }),
-    [usageFilters.range, usageFilters.startDate, usageFilters.endDate, now, data],
+    () =>
+      usageWindowBounds(usageFilters.range, Date.now(), data, {
+        start: usageFilters.startDate,
+        end: usageFilters.endDate,
+      }),
+    [usageFilters.range, usageFilters.startDate, usageFilters.endDate, data, visibilityTick],
   );
   const usageWindowText = useMemo(() => windowLabel(usageWin), [usageWin]);
 
   const usageUnavailable = useMemo(() => {
     if (turnsLoading) return '正在读取调用记录…';
     if (turnsError) return '调用明细读取失败，等待下次同步。';
+    if (dataRequiresExternalTurns(data) && !turnsStore) return '正在准备调用记录…';
     if (usageWin.tracks && !Object.values(usageWin.tracks).some((t) => t.confirmed)) {
       return usageWindowText;
     }
     return undefined;
-  }, [turnsLoading, turnsError, usageWin, usageWindowText]);
+  }, [turnsLoading, turnsError, data, turnsStore, usageWin, usageWindowText]);
 
   const filteredCallRows = useMemo(
     () => filterCallRows(allCallRows, usageFilters, usageWin, data),
@@ -1292,7 +1414,7 @@ export function App() {
                     const next = !overflowOpen;
                     setOverflowOpen(next);
                     if (next && isLocalLiveHost()) {
-                      void refreshTeamUsage();
+                      if (!teamUsageRef.current) void refreshTeamUsage({ local: true, switching: true });
                       void getAutostart().then((st) => st && setAutostart(st));
                       void getUpdateStatus().then((st) => st && setUpdateInfo(st));
                     }
@@ -1459,14 +1581,12 @@ export function App() {
                 onScopeChange={(next) => {
                   if (androidMode) return;
                   setOverviewScope(next);
-                  if (next === 'family') void refreshTeamUsage();
                 }}
                 peekGroup={peekGroup}
                 onPeekGroupChange={handlePeekGroupChange}
                 dark={theme === 'dark'}
                 currency={currency}
                 gbpRate={gbpRate}
-                now={now}
                 androidMode={androidMode}
                 onImportBundle={androidMode ? handleImportAndroidBundle : undefined}
                 onGoToSettings={androidMode ? () => switchTab('settings') : undefined}
@@ -1515,7 +1635,7 @@ export function App() {
                     setTeamSnapshots(new Map());
                     if (hasTeam) {
                       setTimeout(() => {
-                        void refreshTeamUsage(undefined, true);
+                        void refreshTeamUsage({ force: true });
                       }, 150);
                     } else {
                       setTeamUsage(null);
@@ -1528,7 +1648,7 @@ export function App() {
                     teamRevMapRef.current.clear();
                     setTeamSnapshots(new Map());
                     setTimeout(() => {
-                      void refreshTeamUsage(undefined, true);
+                      void refreshTeamUsage({ force: true, local: true });
                     }, 300);
                   }
                   void loadFullTelemetry();

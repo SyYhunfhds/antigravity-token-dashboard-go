@@ -119,6 +119,7 @@ type TeamUsageGetReq struct {
 	Revision string `in:"query" p:"revision" json:"revision"`
 	Group    string `in:"query" p:"group" json:"group"`
 	Force    string `in:"query" p:"force" json:"force"`
+	Local    string `in:"query" p:"local" json:"local"`
 }
 
 type TeamUsageGetRes struct {

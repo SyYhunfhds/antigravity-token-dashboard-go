@@ -512,6 +512,33 @@ export function aggregatePersonalOverview(
   const workspaces = new Map<string, InternalGroup>();
   const byTime = new Map<number, Omit<OverviewBucket, 'date'>>();
   const resolvedWorkspaces = resolveConvoWorkspaces(convos);
+  const turnModelCache = new Map<
+    string,
+    {
+      modelKey: string;
+      label: string;
+      entry: PricingModel | undefined;
+      hasChangesOn: boolean;
+      multiplier: number;
+    }
+  >();
+  const describeTurnModel = (turn: Pick<TelemetryTurn, 'model_id' | 'model_name'>) => {
+    const cacheKey = `${turn.model_id ?? ''}\0${turn.model_name ?? ''}`;
+    let info = turnModelCache.get(cacheKey);
+    if (!info) {
+      const overview = overviewModelOf(turn, pricing);
+      const entry = pricingEntry(turn.model_id, pricing);
+      info = {
+        modelKey: overview.key,
+        label: overview.label,
+        entry,
+        hasChangesOn: Boolean(entry && Object.prototype.hasOwnProperty.call(entry, 'changes_on')),
+        multiplier: quotaMultiplierOf(turn.model_id, pricing),
+      };
+      turnModelCache.set(cacheKey, info);
+    }
+    return info;
+  };
   let skipped = 0;
 
   for (const convo of convos) {
@@ -539,16 +566,14 @@ export function aggregatePersonalOverview(
         continue;
       }
       const tokens = u + c + o;
-      const { key: modelKey, label } = overviewModelOf(turn, pricing);
-      const entry = pricingEntry(turn.model_id, pricing);
+      const { modelKey, label, entry, hasChangesOn, multiplier } = describeTurnModel(turn);
       const estimate = turn.estimated_cost_usd;
-      const amount =
-        entry && Object.prototype.hasOwnProperty.call(entry, 'changes_on')
-          ? rateCostOf(turn.model_id, pricing, turn.timestamp, u, c, o)
-          : turn.model_id !== 'default' && entry?.rates_per_million && estimate != null && Number.isFinite(estimate) && estimate >= 0
-            ? estimate
-            : null;
-      const actualAmount = amount == null ? null : amount * quotaMultiplierOf(turn.model_id, pricing);
+      const amount = hasChangesOn
+        ? rateCostOf(turn.model_id, pricing, turn.timestamp, u, c, o)
+        : turn.model_id !== 'default' && entry?.rates_per_million && estimate != null && Number.isFinite(estimate) && estimate >= 0
+          ? estimate
+          : null;
+      const actualAmount = amount == null ? null : amount * multiplier;
 
       let model = models.get(modelKey);
       if (!model) {
@@ -754,6 +779,26 @@ export function aggregateFamilyOverview(
   const activeGroup = options?.activeGroup ?? teamUsage.group ?? '';
   const snapshotsMap = options?.teamSnapshots;
 
+  const pricing = data?.pricing_models || {};
+  const modelInfoCache = new Map<string, { key: string; label: string; multiplier: number; trackId: string }>();
+  const describeModel = (modelId: string) => {
+    let info = modelInfoCache.get(modelId);
+    if (!info) {
+      const overview = overviewModelOf({ model_id: modelId }, pricing);
+      const trackId =
+        quotaTrackOf({ model_id: modelId }, data) ||
+        (/claude|gpt|3p/i.test(modelId) ? 'claude_gpt' : 'gemini');
+      info = {
+        key: overview.key,
+        label: overview.label,
+        multiplier: quotaMultiplierOf(modelId, pricing),
+        trackId,
+      };
+      modelInfoCache.set(modelId, info);
+    }
+    return info;
+  };
+
   const emptyBucket: Omit<OverviewBucket, 'date'> = {
     total_tokens: 0,
     input_tokens: 0,
@@ -798,7 +843,6 @@ export function aggregateFamilyOverview(
     const currentHour = bucketStart(now, 'hour');
     const oldest = currentHour - (30 * 24 - 1) * OVERVIEW_HOUR_MS;
     const firstHour = Math.max(oldest, bucketStart(start, 'hour'));
-    const pricing = data?.pricing_models || {};
     const byTime = new Map<number, Omit<OverviewBucket, 'date'>>();
     const models = new Map<string, InternalGroup>();
     const members = new Map<string, InternalGroup>();
@@ -870,11 +914,12 @@ export function aggregateFamilyOverview(
       const emitRow = (row: NonNullable<TeamUsagePayload['rows']>[number]) => {
         const [memberId, seconds, modelId, tokens, calls, input, cached, output, microUsd] = row;
         const hour = seconds * 1000;
+        const modelMeta = describeModel(modelId);
         const cost =
           microUsd == null
             ? rateCostOf(modelId, pricing, hour, input ?? null, cached ?? null, output ?? null)
             : microUsd / 1_000_000;
-        const actualCost = cost == null ? null : cost * quotaMultiplierOf(modelId, pricing);
+        const actualCost = cost == null ? null : cost * modelMeta.multiplier;
         let member = members.get(memberId);
         if (!member) {
           const name = allNames.get(memberId) || memberId;
@@ -894,7 +939,7 @@ export function aggregateFamilyOverview(
           };
           members.set(memberId, member);
         }
-        const { key: modelKey, label } = overviewModelOf({ model_id: modelId }, pricing);
+        const { key: modelKey, label } = modelMeta;
         let model = models.get(modelKey);
         if (!model) {
           model = { key: modelKey, label, tokens: 0, calls: null, cost_usd: null, actual_cost_usd: null, pairs: new Map() };
@@ -945,10 +990,7 @@ export function aggregateFamilyOverview(
         const hour = seconds * 1000;
         if (hour < firstHour || hour > end || !groupMemberIds.has(memberId)) continue;
         if (win.tracks) {
-          const trackId =
-            quotaTrackOf({ model_id: modelId }, data) ||
-            (/claude|gpt|3p/i.test(modelId) ? 'claude_gpt' : 'gemini');
-          const track = tracks.get(trackId);
+          const track = tracks.get(describeModel(modelId).trackId);
           if (!track || hour < track.firstHour || (hour === track.firstHour && track.reports.has(memberId))) continue;
         }
         emitRow(row);
@@ -1006,7 +1048,6 @@ export function aggregateFamilyOverview(
   const nicknames = new Map<string, number>();
   for (const name of names.values()) nicknames.set(name, (nicknames.get(name) ?? 0) + 1);
 
-  const pricing = data?.pricing_models || {};
   const byTime = new Map<number, Omit<OverviewBucket, 'date'>>();
   const models = new Map<string, InternalGroup>();
   const members = new Map<string, InternalGroup>();
@@ -1043,10 +1084,7 @@ export function aggregateFamilyOverview(
     const hour = seconds * 1000;
     if (hour < firstHour || hour > end || !names.has(memberId)) continue;
     if (win.tracks) {
-      const trackId =
-        quotaTrackOf({ model_id: modelId }, data) ||
-        (/claude|gpt|3p/i.test(modelId) ? 'claude_gpt' : 'gemini');
-      const track = tracks.get(trackId);
+      const track = tracks.get(describeModel(modelId).trackId);
       if (!track || hour < track.firstHour || (hour === track.firstHour && track.reports.has(memberId))) continue;
     }
     allRows.push(row);
@@ -1063,11 +1101,12 @@ export function aggregateFamilyOverview(
 
   for (const [memberId, seconds, modelId, tokens, calls, input, cached, output, microUsd] of allRows) {
     const hour = seconds * 1000;
+    const modelMeta = describeModel(modelId);
     const cost =
       microUsd == null
         ? rateCostOf(modelId, pricing, hour, input ?? null, cached ?? null, output ?? null)
         : microUsd / 1_000_000;
-    const actualCost = cost == null ? null : cost * quotaMultiplierOf(modelId, pricing);
+    const actualCost = cost == null ? null : cost * modelMeta.multiplier;
 
     let member = members.get(memberId);
     if (!member) {
@@ -1085,7 +1124,7 @@ export function aggregateFamilyOverview(
       };
       members.set(memberId, member);
     }
-    const { key: modelKey, label } = overviewModelOf({ model_id: modelId }, pricing);
+    const { key: modelKey, label } = modelMeta;
     let model = models.get(modelKey);
     if (!model) {
       model = { key: modelKey, label, tokens: 0, calls: null, cost_usd: null, actual_cost_usd: null, pairs: new Map() };
@@ -1167,6 +1206,16 @@ export function collectAllCallRows(data: TelemetryData | null, turnsStore: Turns
   const hasRev = Boolean(data.turns_revision);
   const resolvedWorkspaces = resolveConvoWorkspaces(data.conversations);
   const rows: CallRow[] = [];
+  const modelCache = new Map<
+    string,
+    {
+      model: string;
+      modelName: string;
+      effort: string;
+      overviewModel: { key: string; label: string };
+      multiplier: number;
+    }
+  >();
   let idx = 0;
 
   for (const convo of data.conversations) {
@@ -1183,11 +1232,23 @@ export function collectAllCallRows(data: TelemetryData | null, turnsStore: Turns
       const input =
         total ?? (uncached === null && cached === null ? null : (uncached ?? 0) + (cached ?? 0));
       const cost = rateCostOf(turn.model_id, pricing, turn.timestamp, uncached, cached, output);
-      const multiplier = quotaMultiplierOf(turn.model_id, pricing);
+      const cacheKey = `${turn.model_id ?? ''}\0${turn.model_name ?? ''}`;
+      let modelMeta = modelCache.get(cacheKey);
+      if (!modelMeta) {
+        const model = modelNameOf(turn, pricing);
+        const { modelName, effort } = splitModelEffortLabel(model);
+        modelMeta = {
+          model,
+          modelName,
+          effort,
+          overviewModel: overviewModelOf(turn, pricing),
+          multiplier: quotaMultiplierOf(turn.model_id, pricing),
+        };
+        modelCache.set(cacheKey, modelMeta);
+      }
+      const { model, modelName, effort, overviewModel, multiplier } = modelMeta;
       const thinking = cleanNum(turn.thinking_tokens) ?? 0;
       const answer = output != null ? Math.max(0, output - thinking) : null;
-      const model = modelNameOf(turn, pricing);
-      const { modelName, effort } = splitModelEffortLabel(model);
       rows.push({
         id: `${convo.convo_id}:${turn.step_idx ?? turn.timestamp ?? idx}:${idx}`,
         convo,
@@ -1202,6 +1263,7 @@ export function collectAllCallRows(data: TelemetryData | null, turnsStore: Turns
         model,
         modelName,
         effort,
+        overviewModel,
         input,
         uncached,
         cached,
@@ -1328,7 +1390,7 @@ export function summarizeUsage(
 
   for (const row of rows) {
     const tokens = (row.input ?? 0) + (row.output ?? 0);
-    const m = overviewModelOf(row.turn, pricing);
+    const m = row.overviewModel ?? overviewModelOf(row.turn, pricing);
     const actualCost = row.actualCost !== undefined ? row.actualCost : row.cost;
     addToGroup(ensureGroup(models, m.key, m.label), tokens, row.cost, actualCost);
     addToGroup(ensureGroup(workspaces, row.workspace, row.workspace), tokens, row.cost, actualCost);
@@ -1510,14 +1572,31 @@ export interface CallSortState {
   order: SortOrder;
 }
 
+let lastSortedCalls: {
+  rows: readonly CallRow[];
+  field: CallSortField;
+  order: SortOrder;
+  result: CallRow[];
+} | null = null;
+
 export function sortCallRows(rows: readonly CallRow[], sort: CallSortState): CallRow[] {
+  if (
+    lastSortedCalls &&
+    lastSortedCalls.rows === rows &&
+    lastSortedCalls.field === sort.field &&
+    lastSortedCalls.order === sort.order
+  ) {
+    return lastSortedCalls.result;
+  }
   const dir = sort.order === 'asc' ? 1 : -1;
-  return [...rows].sort((a, b) => {
+  const result = [...rows].sort((a, b) => {
     if (sort.field === 'model') {
       return dir * a.modelName.localeCompare(b.modelName, 'zh-CN') || (b.ms ?? -Infinity) - (a.ms ?? -Infinity);
     }
     return dir * ((a.ms ?? -Infinity) - (b.ms ?? -Infinity));
   });
+  lastSortedCalls = { rows, field: sort.field, order: sort.order, result };
+  return result;
 }
 
 export function exportCallsToCsv(rows: CallRow[]): void {

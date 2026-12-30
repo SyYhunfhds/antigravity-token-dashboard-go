@@ -11,6 +11,8 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.time.Instant;
@@ -39,11 +41,19 @@ import javax.net.ssl.TrustManagerFactory;
 public final class TeamHttpClient {
     private static final String HEADER_USAGE = "X-Antigravity-Usage";
     private static final String HEADER_USAGE_VAL = "1";
+    private static final String HEADER_HOURLY_ONLY = "X-Antigravity-Hourly-Only";
+    private static final String HEADER_HOURLY_ONLY_VAL = "1";
+    private static final String HEADER_HISTORY = "X-Antigravity-History";
     private static final String HEADER_ACCEPT_ENCODING = "Accept-Encoding";
     private static final String HEADER_IF_NONE_MATCH = "If-None-Match";
     private static final String HEADER_ETAG = "ETag";
     private static final String HEADER_CURSOR = "X-Antigravity-Cursor";
     private static final String HEADER_CURSOR_MODE = "X-Antigravity-Cursor-Mode";
+
+    private static final long HOUR_SECONDS = 3600L;
+    private static final long RETENTION_HOURS = 30L * 24L;
+    private static final int MAX_DRAIN_BYTES = 64 * 1024;
+    private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
 
     private static final String MODE_FULL = "full";
     private static final String MODE_DELTA = "delta";
@@ -72,10 +82,19 @@ public final class TeamHttpClient {
 
     private volatile String releaseEtag = "";
     private volatile Map<String, Object> lastUpdatePayload;
+    private volatile boolean paused = false;
 
     public TeamHttpClient(SnapshotStore store, String appVersion) {
         this.store = store;
         this.appVersion = (appVersion == null || appVersion.trim().isEmpty()) ? "dev" : appVersion.trim();
+    }
+
+    public void setPaused(boolean paused) {
+        this.paused = paused;
+    }
+
+    public boolean isPaused() {
+        return this.paused;
     }
 
     public synchronized void configure(
@@ -176,6 +195,10 @@ public final class TeamHttpClient {
         long nowMs = System.currentTimeMillis();
 
         synchronized (state) {
+            if (!force && this.paused) {
+                return buildFetchResult(state, targetGroup, knownRev);
+            }
+
             if (!force && state.hasSnap && (nowMs - state.lastFetchMs) < MIN_POLL_GAP_MS) {
                 return buildFetchResult(state, targetGroup, knownRev);
             }
@@ -187,12 +210,24 @@ public final class TeamHttpClient {
 
             String prevEtag = force ? "" : state.etag;
             String prevCursor = (!force && state.hasSnap) ? state.cursor : "";
+            HistoryRequest historyReq = null;
+            if (!force && prevCursor.isEmpty() && state.hasSnap && state.hourly != null && !state.hourly.isEmpty()) {
+                historyReq = computeUsageHistory(state.hourly, nowMs / 1000L);
+            }
 
             try {
-                HttpResp resp = doUsageGet(baseUrl, targetGroup, prevEtag, prevCursor);
+                HttpResp resp = doUsageGet(
+                        baseUrl,
+                        targetGroup,
+                        prevEtag,
+                        prevCursor,
+                        historyReq != null ? historyReq.digest : ""
+                );
                 if (!prevCursor.isEmpty() && (resp.code == 400 || resp.code == 410)) {
                     state.cursor = "";
-                    resp = doUsageGet(baseUrl, targetGroup, "", "");
+                    prevCursor = "";
+                    historyReq = null;
+                    resp = doUsageGet(baseUrl, targetGroup, "", "", "");
                 }
 
                 long nowSec = System.currentTimeMillis() / 1000L;
@@ -217,6 +252,26 @@ public final class TeamHttpClient {
                 }
 
                 Map<String, Object> wire = MiniJson.parseObject(resp.body);
+                if (!resolveHistoryAndHourlyOnly(wire, resp.hourlyOnly, historyReq)) {
+                    // Range/history mismatch: retry once with a clean full GET (no ETag/cursor/history)
+                    historyReq = null;
+                    resp = doUsageGet(baseUrl, targetGroup, "", "", "");
+                    nowSec = System.currentTimeMillis() / 1000L;
+                    state.lastFetchMs = System.currentTimeMillis();
+                    if (resp.code == 404) {
+                        state.status = "所选家庭组不可用";
+                        return buildFetchResult(state, targetGroup, knownRev);
+                    }
+                    if (resp.code != 200) {
+                        state.status = "同步失败 (HTTP " + resp.code + ")";
+                        return buildFetchResult(state, targetGroup, knownRev);
+                    }
+                    wire = MiniJson.parseObject(resp.body);
+                    if (!resolveHistoryAndHourlyOnly(wire, resp.hourlyOnly, null)) {
+                        throw new IOException("Invalid snapshot range after full retry");
+                    }
+                }
+
                 boolean isDelta = isDeltaResponse(resp.cursorMode, wire, state.hasSnap);
                 applyWireSnap(state, wire, isDelta);
 
@@ -261,8 +316,9 @@ public final class TeamHttpClient {
         }
 
         String apiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = openConnection(apiUrl, false);
+            conn = openConnection(apiUrl, false);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Accept", "application/vnd.github+json");
             conn.setRequestProperty("User-Agent", "antigravity-dashboard-android/" + this.appVersion);
@@ -273,12 +329,14 @@ public final class TeamHttpClient {
 
             int code = conn.getResponseCode();
             if (code == 304 && lastUpdatePayload != null) {
+                drainAndCloseQuietly(conn, code);
                 Map<String, Object> refreshed = new LinkedHashMap<>(lastUpdatePayload);
                 refreshed.put("checked_at", Instant.now().toString());
                 lastUpdatePayload = refreshed;
                 return refreshed;
             }
             if (code != 200) {
+                drainAndCloseQuietly(conn, code);
                 return buildUpdatePayload(
                         "", false, isDev, "", "", "", "", 0L,
                         "error", "检查更新失败 (HTTP " + code + ")", Instant.now().toString()
@@ -290,6 +348,7 @@ public final class TeamHttpClient {
                 releaseEtag = etag;
             }
             String body = readResponseBody(conn, MAX_RELEASE_BYTES);
+            conn = null; // Stream fully read & closed; connection returned to Keep-Alive pool.
             Map<String, Object> rel = MiniJson.parseObject(body);
 
             String tagName = MiniJson.optString(rel, "tag_name", "").trim();
@@ -331,6 +390,9 @@ public final class TeamHttpClient {
             lastUpdatePayload = payload;
             return payload;
         } catch (Exception e) {
+            if (conn != null) {
+                conn.disconnect();
+            }
             return buildUpdatePayload(
                     "", false, isDev, "", "", "", "", 0L,
                     "error", "无法连接 GitHub Releases 检查更新", Instant.now().toString()
@@ -382,23 +444,48 @@ public final class TeamHttpClient {
         return map;
     }
 
-    private HttpResp doUsageGet(String baseUrl, String groupId, String prevEtag, String prevCursor) throws IOException {
+    private HttpResp doUsageGet(
+            String baseUrl,
+            String groupId,
+            String prevEtag,
+            String prevCursor,
+            String historyDigest
+    ) throws IOException {
         String urlStr = buildUsageUrl(baseUrl, groupId, prevCursor);
         HttpURLConnection conn = openConnection(urlStr, true);
-        conn.setRequestMethod("GET"); // STRICT READ-ONLY: NEVER POST!
-        conn.setRequestProperty(HEADER_USAGE, HEADER_USAGE_VAL);
-        conn.setRequestProperty(HEADER_ACCEPT_ENCODING, "gzip");
-        if (prevEtag != null && !prevEtag.isEmpty()) {
-            conn.setRequestProperty(HEADER_IF_NONE_MATCH, prevEtag);
-        }
+        boolean success = false;
+        try {
+            conn.setRequestMethod("GET"); // STRICT READ-ONLY: NEVER POST!
+            conn.setRequestProperty(HEADER_USAGE, HEADER_USAGE_VAL);
+            conn.setRequestProperty(HEADER_HOURLY_ONLY, HEADER_HOURLY_ONLY_VAL);
+            conn.setRequestProperty(HEADER_ACCEPT_ENCODING, "gzip");
+            if (prevEtag != null && !prevEtag.isEmpty()) {
+                conn.setRequestProperty(HEADER_IF_NONE_MATCH, prevEtag);
+            }
+            if (historyDigest != null && !historyDigest.isEmpty()) {
+                conn.setRequestProperty(HEADER_HISTORY, historyDigest);
+            }
 
-        int code = conn.getResponseCode();
-        String etag = safeHeader(conn, HEADER_ETAG);
-        String cursor = safeHeader(conn, HEADER_CURSOR);
-        String cursorMode = safeHeader(conn, HEADER_CURSOR_MODE);
-        String body = (code == 200) ? readResponseBody(conn, MAX_BODY_BYTES) : "";
-        conn.disconnect();
-        return new HttpResp(code, etag, cursor, cursorMode, body);
+            int code = conn.getResponseCode();
+            String etag = safeHeader(conn, HEADER_ETAG);
+            String cursor = safeHeader(conn, HEADER_CURSOR);
+            String cursorMode = safeHeader(conn, HEADER_CURSOR_MODE);
+            boolean hourlyOnly = HEADER_HOURLY_ONLY_VAL.equals(safeHeader(conn, HEADER_HOURLY_ONLY));
+            String body;
+            if (code == 200) {
+                body = readResponseBody(conn, MAX_BODY_BYTES);
+            } else {
+                drainAndCloseQuietly(conn, code);
+                body = "";
+            }
+            success = true;
+            return new HttpResp(code, etag, cursor, cursorMode, hourlyOnly, body);
+        } finally {
+            // Only disconnect on abnormal/incomplete reads so healthy Keep-Alive TLS sockets stay pooled.
+            if (!success) {
+                conn.disconnect();
+            }
+        }
     }
 
     private HttpURLConnection openConnection(String urlStr, boolean useCustomCa) throws IOException {
@@ -465,6 +552,233 @@ public final class TeamHttpClient {
             }
             return new String(out.toByteArray(), StandardCharsets.UTF_8);
         }
+    }
+
+    private static void drainAndCloseQuietly(HttpURLConnection conn, int code) {
+        if (conn == null) return;
+        InputStream stream = null;
+        boolean drained = false;
+        try {
+            stream = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
+            if (stream == null) {
+                drained = true;
+            } else {
+                byte[] buf = new byte[4096];
+                int remaining = MAX_DRAIN_BYTES;
+                int n;
+                while (remaining > 0 && (n = stream.read(buf, 0, Math.min(buf.length, remaining))) >= 0) {
+                    remaining -= n;
+                }
+                drained = (stream.read() < 0);
+            }
+        } catch (IOException ignored) {
+            drained = false;
+        } finally {
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (IOException ignored) {
+                    drained = false;
+                }
+            }
+            if (!drained) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    /**
+     * Computes Release 42 X-Antigravity-History bounds, filtered history rows, and SHA-256 hex digest.
+     * Byte-for-byte identical to Python team_usage.py:usage_history(hourly, now).
+     */
+    static HistoryRequest computeUsageHistory(List<Object> hourly, long nowSec) {
+        long newest = Math.floorDiv(nowSec, HOUR_SECONDS) * HOUR_SECONDS;
+        long oldest = newest - (RETENTION_HOURS - 1L) * HOUR_SECONDS;
+        List<Object> history = new ArrayList<>();
+        if (hourly != null) {
+            for (Object item : hourly) {
+                if (!(item instanceof List)) continue;
+                List<?> row = (List<?>) item;
+                if (row.size() < 2 || !(row.get(1) instanceof Number)) continue;
+                long hour = ((Number) row.get(1)).longValue();
+                if (hour >= oldest && hour < newest) {
+                    history.add(item);
+                }
+            }
+        }
+        String canonicalJson = serializeHistoryPayload(newest, history);
+        String digest = sha256Hex(canonicalJson.getBytes(StandardCharsets.UTF_8));
+        return new HistoryRequest(newest, history, digest);
+    }
+
+    static String serializeHistoryPayload(long newest, List<Object> history) {
+        StringBuilder sb = new StringBuilder(Math.max(64, history.size() * 64));
+        sb.append('[').append(newest).append(',');
+        writeCanonicalJson(sb, history);
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static void writeCanonicalJson(StringBuilder sb, Object value) {
+        if (value == null) {
+            sb.append("null");
+        } else if (value instanceof String) {
+            writeCanonicalString(sb, (String) value);
+        } else if (value instanceof Boolean) {
+            sb.append(((Boolean) value) ? "true" : "false");
+        } else if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte) {
+            sb.append(((Number) value).longValue());
+        } else if (value instanceof Number) {
+            double d = ((Number) value).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) {
+                sb.append("null");
+            } else {
+                sb.append(value);
+            }
+        } else if (value instanceof List<?>) {
+            sb.append('[');
+            List<?> list = (List<?>) value;
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append(',');
+                writeCanonicalJson(sb, list.get(i));
+            }
+            sb.append(']');
+        } else if (value instanceof Map<?, ?>) {
+            sb.append('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                writeCanonicalString(sb, String.valueOf(entry.getKey()));
+                sb.append(':');
+                writeCanonicalJson(sb, entry.getValue());
+            }
+            sb.append('}');
+        } else {
+            writeCanonicalString(sb, String.valueOf(value));
+        }
+    }
+
+    private static void writeCanonicalString(StringBuilder sb, String s) {
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+            }
+        }
+        sb.append('"');
+    }
+
+    private static String sha256Hex(byte[] input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(input);
+            char[] hex = new char[hash.length * 2];
+            for (int i = 0; i < hash.length; i++) {
+                int v = hash[i] & 0xFF;
+                hex[i * 2] = HEX_LOWER[v >>> 4];
+                hex[i * 2 + 1] = HEX_LOWER[v & 0x0F];
+            }
+            return new String(hex);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    /**
+     * Resolves Release 42 history_before delta splicing and X-Antigravity-Hourly-Only row derivation.
+     * Returns false if history_before validation fails so caller can retry a clean full GET.
+     */
+    private static boolean resolveHistoryAndHourlyOnly(
+            Map<String, Object> wire,
+            boolean hourlyOnly,
+            HistoryRequest historyReq
+    ) throws IOException {
+        if (wire == null) {
+            throw new IOException("Empty usage payload");
+        }
+        boolean hasHistoryBefore = wire.containsKey("history_before");
+        if (hourlyOnly || hasHistoryBefore) {
+            List<Object> hourly = MiniJson.optList(wire, "hourly");
+            if (hourly == null) {
+                throw new IOException("Invalid hourly snapshot");
+            }
+            for (Object item : hourly) {
+                if (!(item instanceof List)) {
+                    throw new IOException("Invalid hourly row");
+                }
+            }
+            if (hasHistoryBefore) {
+                if (historyReq == null
+                        || !isExactLong(wire.get("history_before"), historyReq.newest)
+                        || !isValidHistoryDeltaHourly(hourly, historyReq.newest)) {
+                    return false;
+                }
+                List<Object> combined = new ArrayList<>(hourly.size() + historyReq.history.size());
+                combined.addAll(hourly);
+                combined.addAll(historyReq.history);
+                wire.put("hourly", combined);
+                hourly = combined;
+            }
+            if (hourlyOnly || !wire.containsKey("rows")) {
+                wire.put("rows", deriveRowsFromHourly(hourly));
+            }
+        }
+        return true;
+    }
+
+    private static boolean isExactLong(Object obj, long expected) {
+        if (obj instanceof Long) {
+            return ((Long) obj).longValue() == expected;
+        }
+        if (obj instanceof Integer) {
+            return ((Integer) obj).longValue() == expected;
+        }
+        return false;
+    }
+
+    private static boolean isValidHistoryDeltaHourly(List<Object> hourly, long expectedNewest) {
+        if (hourly == null) return false;
+        for (Object item : hourly) {
+            if (!(item instanceof List)) return false;
+            List<?> row = (List<?>) item;
+            if (row.size() != 9 || !isExactLong(row.get(1), expectedNewest)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static List<Object> deriveRowsFromHourly(List<Object> hourly) {
+        if (hourly == null || hourly.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<Object> rows = new ArrayList<>(hourly.size());
+        for (Object item : hourly) {
+            if (!(item instanceof List)) continue;
+            List<?> cols = (List<?>) item;
+            if (cols.size() < 4) continue;
+            List<Object> row = new ArrayList<>(4);
+            row.add(cols.get(0));
+            row.add(cols.get(1));
+            row.add(cols.get(2));
+            row.add(cols.get(3));
+            rows.add(row);
+        }
+        return rows;
     }
 
     private static boolean isDeltaResponse(String modeHeader, Map<String, Object> wire, boolean hasBase) {
@@ -644,10 +958,18 @@ public final class TeamHttpClient {
             state.status = "缓存数据";
             List<Object> members = MiniJson.optList(saved, "members");
             if (members != null) state.members = members;
-            List<Object> rows = MiniJson.optList(saved, "rows");
-            if (rows != null) state.rows = rows;
             List<Object> hourly = MiniJson.optList(saved, "hourly");
-            if (hourly != null) state.hourly = hourly;
+            List<Object> rows = MiniJson.optList(saved, "rows");
+            if (hourly != null && !hourly.isEmpty()) {
+                state.hourly = hourly;
+                state.rows = deriveRowsFromHourly(hourly);
+            } else if (rows != null) {
+                state.rows = rows;
+                state.hourly = hourly != null ? hourly : new ArrayList<>();
+            } else {
+                state.hourly = new ArrayList<>();
+                state.rows = new ArrayList<>();
+            }
             List<Object> splits = MiniJson.optList(saved, "cycle_splits");
             if (splits != null) state.cycleSplits = splits;
             Map<String, Object> colors = MiniJson.optObject(saved, "member_colors");
@@ -683,7 +1005,9 @@ public final class TeamHttpClient {
         saved.put("cursor", state.cursor);
         saved.put("lastSync", state.lastSync);
         saved.put("members", state.members);
-        saved.put("rows", state.rows);
+        if ((state.hourly == null || state.hourly.isEmpty()) && state.rows != null && !state.rows.isEmpty()) {
+            saved.put("rows", state.rows);
+        }
         saved.put("hourly", state.hourly);
         saved.put("cycle_splits", state.cycleSplits);
         saved.put("member_colors", state.memberColors);
@@ -744,18 +1068,32 @@ public final class TeamHttpClient {
         }
     }
 
+    static final class HistoryRequest {
+        final long newest;
+        final List<Object> history;
+        final String digest;
+
+        HistoryRequest(long newest, List<Object> history, String digest) {
+            this.newest = newest;
+            this.history = history;
+            this.digest = digest;
+        }
+    }
+
     private static final class HttpResp {
         final int code;
         final String etag;
         final String cursor;
         final String cursorMode;
+        final boolean hourlyOnly;
         final String body;
 
-        HttpResp(int code, String etag, String cursor, String cursorMode, String body) {
+        HttpResp(int code, String etag, String cursor, String cursorMode, boolean hourlyOnly, String body) {
             this.code = code;
             this.etag = etag;
             this.cursor = cursor;
             this.cursorMode = cursorMode;
+            this.hourlyOnly = hourlyOnly;
             this.body = body;
         }
     }
