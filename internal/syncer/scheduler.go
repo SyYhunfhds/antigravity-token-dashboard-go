@@ -77,6 +77,7 @@ type Options struct {
 	OutputDir      string
 	Interval       time.Duration
 	MinGap         time.Duration
+	Headless       bool
 }
 
 // SyncState holds a snapshot of scheduler activity for status endpoints.
@@ -96,6 +97,7 @@ type Scheduler struct {
 	teamClient *team.Client
 
 	mu           sync.RWMutex
+	runMu        sync.Mutex
 	latest       *aggregator.ExportResult
 	lastDigest   [32]byte
 	hasDigest    bool
@@ -107,6 +109,7 @@ type Scheduler struct {
 	revision     int
 	wakeCh       chan struct{}
 	lastActive   atomic.Int64
+	webOn        atomic.Bool
 }
 
 // NewSchedulerWithInjector builds Scheduler using samber/do dependencies.
@@ -136,6 +139,7 @@ func NewSchedulerWithInjector(i do.Injector) (*Scheduler, error) {
 		ExtraDirs:      cfg.ExtraDirs,
 		OutputDir:      cfg.OutputDir,
 		Interval:       cfg.Interval,
+		Headless:       cfg.Headless,
 	}, cat, trajClient, teamClient, log), nil
 }
 
@@ -173,7 +177,10 @@ func NewScheduler(
 			wakeCh:     make(chan struct{}, int(wakeCap)),
 		}
 	)
-	sched.lastActive.Store(time.Now().Unix())
+	{
+		sched.lastActive.Store(time.Now().Unix())
+		sched.webOn.Store(!opts.Headless)
+	}
 	return sched
 }
 
@@ -219,6 +226,42 @@ func (s *Scheduler) Latest() *aggregator.ExportResult {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.latest
+}
+
+// WebOn reports whether full Web payload export is enabled.
+func (s *Scheduler) WebOn() bool {
+	return s.webOn.Load()
+}
+
+// SetWebOn switches between full Web payload mode and telemetry-only headless mode.
+func (s *Scheduler) SetWebOn(on bool) {
+	if !on {
+		s.webOn.Store(false)
+		s.mu.Lock()
+		{
+			s.latest = nil
+			s.hasDigest = false
+		}
+		s.mu.Unlock()
+		{
+			aggregator.ClearCache()
+			debug.FreeOSMemory()
+		}
+		return
+	}
+	s.webOn.Store(true)
+	s.mu.Lock()
+	s.hasDigest = false
+	s.mu.Unlock()
+}
+
+// EnsureReady guarantees that a Web export snapshot exists before opening the UI.
+func (s *Scheduler) EnsureReady() error {
+	if s.Latest() != nil {
+		return nil
+	}
+	_, err := s.RunOnce()
+	return err
 }
 
 func (s *Scheduler) Status() SyncState {
@@ -397,6 +440,9 @@ func calcSyncDigest(
 
 // RunOnce executes one telemetry scan, RPC supplement, change-detected aggregation, and optional disk write.
 func (s *Scheduler) RunOnce() (*aggregator.ExportResult, error) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+
 	var (
 		started = time.Now()
 		changed = false
@@ -463,35 +509,61 @@ func (s *Scheduler) RunOnce() (*aggregator.ExportResult, error) {
 		sharedQuota = s.teamClient.SharedQuota()
 	}
 
-	// 3. Change-detection short-circuit: skip full JSON rebuild when inputs are identical
+	// 3. Change-detection short-circuit & headless telemetry-only fast path
 	var (
 		digest = calcSyncDigest(loaded, supp, liveQuota, sharedQuota)
+		webOn  = s.webOn.Load()
 	)
+	if !webOn && outputDir == "" {
+		if hasHash && digest == prevHash {
+			s.runTeamSync(nil, liveQuota)
+			return &aggregator.ExportResult{
+				LiveQuota:     liveQuota,
+				ConvoCount:    len(loaded) + len(supp),
+				ExportSeconds: time.Since(started).Seconds(),
+			}, nil
+		}
+		var (
+			sessions = collectSessions(loaded, supp, discoverErr)
+			turns    = aggregator.BuildTurns(sessions, s.cat)
+		)
+		changed = true
+		s.mu.Lock()
+		{
+			s.latest = nil
+			s.lastDigest = digest
+			s.hasDigest = true
+		}
+		s.mu.Unlock()
+
+		s.runTeamSync(turns, liveQuota)
+		var (
+			convoCount = len(turns)
+		)
+		{
+			turns = nil
+			sessions = nil
+			loaded = nil
+			supp = nil
+		}
+		if parsedCount > 0 {
+			debug.FreeOSMemory()
+		}
+		return &aggregator.ExportResult{
+			LiveQuota:     liveQuota,
+			ConvoCount:    convoCount,
+			ExportSeconds: time.Since(started).Seconds(),
+		}, nil
+	}
+
 	if prevRes != nil && hasHash && digest == prevHash && outputDir == "" {
 		s.runTeamSync(nil, liveQuota)
 		return prevRes, nil
 	}
 
 	var (
-		sessions = make([]aggregator.SessionInput, 0, len(loaded)+len(supp))
+		sessions = collectSessions(loaded, supp, discoverErr)
 	)
-	if discoverErr == nil {
-		for _, item := range loaded {
-			if len(item.Turns) == 0 {
-				continue
-			}
-			sessions = append(sessions, aggregator.SessionInput{
-				Meta:  item.Meta,
-				Turns: item.Turns,
-			})
-		}
-	}
-	for _, item := range supp {
-		sessions = append(sessions, aggregator.SessionInput{
-			Meta:  item.Meta,
-			Turns: item.Turns,
-		})
-	}
 
 	// 4. Aggregate into deduplicated dashboard JS/JSON payloads
 	res, turnsByConvo, err := aggregator.BuildExport(sessions, liveQuota, sharedQuota, s.cat, started)
@@ -538,9 +610,9 @@ func (s *Scheduler) StartLoop(ctx context.Context) {
 		res, err := s.RunOnce()
 		if err != nil {
 			s.log.Errorf(ctx, "同步失败，保留上次数据：%v", err)
-		} else {
-			s.log.Infof(ctx, "[sync] conversations=%d export=%.2fs live_quota=%v",
-				res.ConvoCount, res.ExportSeconds, res.LiveQuota != nil && res.LiveQuota.Available)
+		} else if res != nil {
+			s.log.Infof(ctx, "[sync] conversations=%d export=%.2fs live_quota=%v web=%v",
+				res.ConvoCount, res.ExportSeconds, res.LiveQuota != nil && res.LiveQuota.Available, s.webOn.Load())
 		}
 
 		var (
@@ -568,6 +640,34 @@ func (s *Scheduler) StartLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func collectSessions(
+	loaded []telemetry.LoadedConvo,
+	supp []rpc.SupplementedSession,
+	discoverErr error,
+) []aggregator.SessionInput {
+	var (
+		sessions = make([]aggregator.SessionInput, 0, len(loaded)+len(supp))
+	)
+	if discoverErr == nil {
+		for _, item := range loaded {
+			if len(item.Turns) == 0 {
+				continue
+			}
+			sessions = append(sessions, aggregator.SessionInput{
+				Meta:  item.Meta,
+				Turns: item.Turns,
+			})
+		}
+	}
+	for _, item := range supp {
+		sessions = append(sessions, aggregator.SessionInput{
+			Meta:  item.Meta,
+			Turns: item.Turns,
+		})
+	}
+	return sessions
 }
 
 func writeOutputs(dir string, res *aggregator.ExportResult) error {

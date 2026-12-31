@@ -413,6 +413,7 @@ export interface ServerSettings {
   port: number;
   interval_seconds: number;
   antigravity_dir: string;
+  headless: boolean;
 }
 
 export interface LoggerSettings {

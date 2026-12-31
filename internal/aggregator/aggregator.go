@@ -668,6 +668,58 @@ func assembleTurnsGzip(items []convoCacheItem) ([]byte, string, error) {
 	return outBuf.Bytes(), hex.EncodeToString(revHash.Sum(nil)), nil
 }
 
+// ClearCache releases cached per-conversation export items to reclaim memory in headless mode.
+func ClearCache() {
+	exportCacheMu.Lock()
+	exportCache = make(map[string]convoCacheItem)
+	exportCacheMu.Unlock()
+}
+
+// BuildTurns enriches and sorts per-conversation turns for telemetry-only sync,
+// skipping all Web JSON/JS serialization and gzip pre-compression.
+func BuildTurns(sessions []SessionInput, cat *catalog.Catalog) map[string][]telemetry.Turn {
+	var (
+		out = make(map[string][]telemetry.Turn, len(sessions))
+	)
+	for _, sess := range sessions {
+		if len(sess.Turns) == 0 {
+			continue
+		}
+		var (
+			cid      = sess.Meta.ConvoID
+			enriched = make([]telemetry.Turn, 0, len(sess.Turns))
+		)
+		for _, t := range sess.Turns {
+			var (
+				mid = cat.ResolveModelID(t.ModelID)
+			)
+			{
+				t.ModelID = mid
+				t.ModelName = cat.ModelName(mid)
+				t.QuotaTrack = cat.QuotaTrack(mid)
+				t.ConvoID = cid
+			}
+			ts, _ := turnTime(&t)
+			var (
+				cost = cat.EstimateCostUSD(mid, ts, t.PromptTokensUncached, t.CachedTokens, t.OutputTokensTotal)
+			)
+			{
+				t.EstimatedCostUSD = cost
+				t.AvoidedCostUSD = cost
+			}
+			enriched = append(enriched, t)
+		}
+		sort.Slice(enriched, func(i, j int) bool {
+			if enriched[i].Timestamp != enriched[j].Timestamp {
+				return enriched[i].Timestamp < enriched[j].Timestamp
+			}
+			return enriched[i].StepIdx < enriched[j].StepIdx
+		})
+		out[cid] = enriched
+	}
+	return out
+}
+
 // BuildExport aggregates all local and supplemented sessions into pre-compressed dashboard JS/JSON payloads.
 // It returns turnsByConvo separately so the caller can hand it to team sync without pinning it on ExportResult.
 func BuildExport(

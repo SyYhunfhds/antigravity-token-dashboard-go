@@ -294,9 +294,27 @@ export async function postStopDashboard(): Promise<number> {
   return res.status;
 }
 
+function normalizeDashboardSettings(raw: DashboardSettings): DashboardSettings {
+  return {
+    ...raw,
+    server: {
+      ...raw.server,
+      headless: Boolean(raw?.server?.headless),
+    },
+  };
+}
+
+function normalizeSettingsResponse(res: SettingsResponse): SettingsResponse {
+  return {
+    ...res,
+    settings: normalizeDashboardSettings(res.settings),
+    defaults: normalizeDashboardSettings(res.defaults),
+  };
+}
+
 export async function fetchSettings(): Promise<SettingsResponse> {
   if (isAndroidApp()) {
-    return androidInvoke<SettingsResponse>('get_settings');
+    return normalizeSettingsResponse(await androidInvoke<SettingsResponse>('get_settings'));
   }
   const res = await fetch('/__dashboard/settings', {
     method: 'GET',
@@ -307,12 +325,12 @@ export async function fetchSettings(): Promise<SettingsResponse> {
   if (!res.ok || !payload) {
     throw new Error(payload?.error || `HTTP ${res.status}`);
   }
-  return payload;
+  return normalizeSettingsResponse(payload);
 }
 
 export async function saveSettings(settings: DashboardSettings): Promise<SettingsResponse> {
   if (isAndroidApp()) {
-    return androidInvoke<SettingsResponse>('save_settings', settings);
+    return normalizeSettingsResponse(await androidInvoke<SettingsResponse>('save_settings', settings));
   }
   const res = await fetch('/__dashboard/settings', {
     method: 'POST',
@@ -326,7 +344,7 @@ export async function saveSettings(settings: DashboardSettings): Promise<Setting
   if (!res.ok || !payload) {
     throw new Error(payload?.error || `HTTP ${res.status}`);
   }
-  return payload;
+  return normalizeSettingsResponse(payload);
 }
 
 export async function exportTeamBundle(): Promise<TeamBundleExportRes> {
@@ -344,7 +362,11 @@ export async function exportTeamBundle(): Promise<TeamBundleExportRes> {
 
 export async function importTeamBundle(uri: string, applyGroup: boolean): Promise<TeamBundleImportRes> {
   if (isAndroidApp()) {
-    return androidInvoke<TeamBundleImportRes>('import_bundle', { uri, apply_group: applyGroup });
+    const res = await androidInvoke<TeamBundleImportRes>('import_bundle', { uri, apply_group: applyGroup });
+    return {
+      ...res,
+      settings_response: normalizeSettingsResponse(res.settings_response),
+    };
   }
   const res = await fetch('/__dashboard/team-bundle/import', {
     method: 'POST',
@@ -358,7 +380,10 @@ export async function importTeamBundle(uri: string, applyGroup: boolean): Promis
   if (!res.ok || !payload) {
     throw new Error(payload?.error || `HTTP ${res.status}`);
   }
-  return payload;
+  return {
+    ...payload,
+    settings_response: normalizeSettingsResponse(payload.settings_response),
+  };
 }
 
 interface RawPricingCatalog {

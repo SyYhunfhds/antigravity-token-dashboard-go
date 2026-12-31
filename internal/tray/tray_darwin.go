@@ -8,9 +8,11 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	"antigravity-token-dashboard-go/assets"
 	"antigravity-token-dashboard-go/internal/config"
+	"antigravity-token-dashboard-go/internal/server"
 	"antigravity-token-dashboard-go/internal/syncer"
 	"antigravity-token-dashboard-go/internal/updater"
 	"fyne.io/systray"
@@ -23,16 +25,66 @@ type Tray struct {
 	log      *glog.Logger
 	sched    *syncer.Scheduler
 	upd      *updater.Updater
+	srv      *server.Server
+	webMu    sync.Mutex
 	quitOnce sync.Once
 }
 
-func New(cfg *config.AppConfig, log *glog.Logger, sched *syncer.Scheduler, upd *updater.Updater) *Tray {
+func New(
+	cfg *config.AppConfig,
+	log *glog.Logger,
+	sched *syncer.Scheduler,
+	upd *updater.Updater,
+	srv *server.Server,
+) *Tray {
 	return &Tray{
 		cfg:   cfg,
 		log:   log,
 		sched: sched,
 		upd:   upd,
+		srv:   srv,
 	}
+}
+
+func (t *Tray) ensureWeb(ctx context.Context) (string, bool) {
+	t.webMu.Lock()
+	defer t.webMu.Unlock()
+
+	if t.srv == nil {
+		return "", false
+	}
+	if !t.srv.Running() {
+		if _, err := t.srv.Start(); err != nil {
+			t.log.Errorf(ctx, "启动 Web 服务失败：%v", err)
+			return "", false
+		}
+	}
+	if t.sched != nil {
+		if err := t.sched.EnsureReady(); err != nil {
+			t.log.Warningf(ctx, "准备 Web 数据快照失败：%v", err)
+		}
+	}
+	var (
+		base = t.srv.URL()
+	)
+	if base == "" {
+		return "", false
+	}
+	return base, true
+}
+
+func (t *Tray) openPage(ctx context.Context, settings bool) {
+	base, ok := t.ensureWeb(ctx)
+	if !ok {
+		return
+	}
+	var (
+		target = base + string(pathIndex)
+	)
+	if settings {
+		target = base + string(pathSettings)
+	}
+	_ = exec.Command("open", target).Start()
 }
 
 // Run starts the macOS Cocoa menu bar loop on the calling (main) goroutine
@@ -44,40 +96,115 @@ func (t *Tray) Run(ctx context.Context, onQuit func()) {
 	}()
 
 	onReady := func() {
-		if icon, err := assets.ReadConfigFile("tray_icon_mac.png"); err == nil && len(icon) > 0 {
+		if icon, err := assets.ReadConfigFile(string(iconMac)); err == nil && len(icon) > 0 {
 			systray.SetTemplateIcon(icon, icon)
 		} else {
-			systray.SetTitle("AG")
+			systray.SetTitle(string(titleMac))
 		}
-		systray.SetTooltip("Antigravity 额度与用量看板")
 
-		addr := fmt.Sprintf("http://127.0.0.1:%d", t.cfg.Port)
-		indexURL := addr + "/index.html"
-		settingsURL := indexURL + "#/settings"
-
-		mAddr := systray.AddMenuItem(fmt.Sprintf("监听地址: %s", addr), "点击复制看板地址到剪贴板")
-		mOpen := systray.AddMenuItem("打开 Web 页面", "在默认浏览器中打开看板")
-		mSettings := systray.AddMenuItem("设置", "打开看板 YAML 配置页面")
-		mSync := systray.AddMenuItem("立即同步", "立即采集本地 Antigravity 会话数据")
-		mUpdate := systray.AddMenuItem("检查更新", "检查 GitHub Releases 新版本")
+		var (
+			mAddr     = systray.AddMenuItem(string(labelHeadless), string(hintAddr))
+			mWeb      = systray.AddMenuItem(string(labelStartWeb), string(hintWeb))
+			mOpen     = systray.AddMenuItem(string(labelOpen), string(hintOpen))
+			mSettings = systray.AddMenuItem(string(labelSettings), string(hintSettings))
+			mSync     = systray.AddMenuItem(string(labelSync), string(hintSync))
+			mUpdate   = systray.AddMenuItem(string(labelUpdate), string(hintUpdate))
+		)
 		systray.AddSeparator()
-		mQuit := systray.AddMenuItem("退出", "停止后台服务并退出")
+		var (
+			mQuit = systray.AddMenuItem(string(labelQuit), string(hintQuit))
+		)
+
+		syncMenu := func(running bool, port int) {
+			if running && port > 0 {
+				var (
+					addr = fmt.Sprintf("http://127.0.0.1:%d", port)
+				)
+				{
+					systray.SetTooltip(string(tipWeb))
+					mAddr.SetTitle(string(labelAddrPref) + addr)
+					mAddr.Enable()
+					mWeb.SetTitle(string(labelStopWeb))
+				}
+				return
+			}
+			{
+				systray.SetTooltip(string(tipHeadless))
+				mAddr.SetTitle(string(labelHeadless))
+				mAddr.Disable()
+				mWeb.SetTitle(string(labelStartWeb))
+			}
+		}
+
+		syncUpdate := func() {
+			if t.upd == nil {
+				return
+			}
+			var (
+				st = t.upd.Status()
+			)
+			if st.HasUpdate && st.LatestVersion != "" {
+				mUpdate.SetTitle(string(labelNewVer) + st.LatestVersion + string(labelClickView))
+				return
+			}
+			mUpdate.SetTitle(string(labelUpdate))
+		}
+
+		if t.srv != nil {
+			syncMenu(t.srv.Running(), t.srv.Port())
+			t.srv.OnState(syncMenu)
+		} else {
+			syncMenu(false, 0)
+		}
+		syncUpdate()
 
 		go func() {
+			var (
+				ticker = time.NewTicker(time.Duration(updatePoll))
+			)
+			defer ticker.Stop()
+
 			for {
 				select {
 				case <-ctx.Done():
 					return
+				case <-ticker.C:
+					syncUpdate()
 				case <-mAddr.ClickedCh:
+					if t.srv == nil || !t.srv.Running() {
+						continue
+					}
+					var (
+						indexURL = t.srv.URL() + string(pathIndex)
+					)
 					if err := copyTextMacClipboard(indexURL); err != nil {
 						t.log.Warningf(ctx, "复制看板地址失败：%v", err)
 					} else {
 						t.log.Infof(ctx, "已复制看板地址到剪贴板：%s", indexURL)
 					}
+				case <-mWeb.ClickedCh:
+					go func() {
+						if t.srv == nil {
+							return
+						}
+						if t.srv.Running() {
+							t.webMu.Lock()
+							err := t.srv.Stop()
+							t.webMu.Unlock()
+							if err != nil {
+								t.log.Errorf(ctx, "关闭 Web 服务失败：%v", err)
+							} else {
+								t.log.Info(ctx, "已通过状态栏关闭 Web 服务，切回纯遥测模式")
+							}
+							return
+						}
+						t.openPage(ctx, false)
+						t.log.Info(ctx, "已通过状态栏启动 Web 服务并打开看板")
+					}()
 				case <-mOpen.ClickedCh:
-					_ = exec.Command("open", indexURL).Start()
+					go t.openPage(ctx, false)
 				case <-mSettings.ClickedCh:
-					_ = exec.Command("open", settingsURL).Start()
+					go t.openPage(ctx, true)
 				case <-mSync.ClickedCh:
 					t.sched.Request(true)
 					t.log.Info(ctx, "已通过状态栏菜单触发手动同步")
@@ -85,9 +212,10 @@ func (t *Tray) Run(ctx context.Context, onQuit func()) {
 					if t.upd != nil {
 						go func() {
 							_ = t.upd.Check(ctx)
+							syncUpdate()
 						}()
 					}
-					_ = exec.Command("open", settingsURL).Start()
+					go t.openPage(ctx, true)
 					t.log.Info(ctx, "已通过状态栏菜单触发检查更新")
 				case <-mQuit.ClickedCh:
 					if onQuit != nil {
@@ -112,7 +240,9 @@ func (t *Tray) Quit() {
 }
 
 func copyTextMacClipboard(text string) error {
-	cmd := exec.Command("pbcopy")
+	var (
+		cmd = exec.Command("pbcopy")
+	)
 	cmd.Stdin = strings.NewReader(text)
 	return cmd.Run()
 }

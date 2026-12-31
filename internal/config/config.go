@@ -25,6 +25,7 @@ type ServerSettings struct {
 	Port            int    `yaml:"port" json:"port" default:"18765"`
 	IntervalSeconds int    `yaml:"interval_seconds" json:"interval_seconds" default:"60"`
 	AntigravityDir  string `yaml:"antigravity_dir" json:"antigravity_dir" default:""`
+	Headless        bool   `yaml:"headless" json:"headless" default:"false"`
 }
 
 type LoggerSettings struct {
@@ -164,7 +165,9 @@ func LoadFromGCfg(ctx context.Context) (DashboardSettings, string, bool) {
 // AppConfig holds runtime configuration resolved from creasty/defaults, GoFrame gcfg YAML, and explicit CLI flags.
 type AppConfig struct {
 	Port           int
+	PreferredPort  int
 	ListeningPort  int
+	Headless       bool
 	Interval       time.Duration
 	Once           bool
 	NoOpen         bool
@@ -196,6 +199,8 @@ func DefaultAppConfig() *AppConfig {
 	settings, cfgPath, cfgExists := LoadFromGCfg(context.Background())
 	return &AppConfig{
 		Port:           settings.Server.Port,
+		PreferredPort:  settings.Server.Port,
+		Headless:       settings.Server.Headless,
 		Interval:       time.Duration(settings.Server.IntervalSeconds) * time.Second,
 		AntigravityDir: EffectiveAntigravityDir(settings.Server.AntigravityDir),
 		StateDir:       filepath.Join(home, ".antigravity-token-dashboard"),
@@ -389,6 +394,8 @@ func (m *Manager) Save(s DashboardSettings) error {
 	if m.appCfg != nil {
 		m.appCfg.Settings = s
 		m.appCfg.ConfigExists = true
+		m.appCfg.PreferredPort = s.Server.Port
+		m.appCfg.Headless = s.Server.Headless
 		m.appCfg.Interval = time.Duration(s.Server.IntervalSeconds) * time.Second
 		m.appCfg.AntigravityDir = EffectiveAntigravityDir(s.Server.AntigravityDir)
 		m.appCfg.TeamURL = s.Telemetry.TeamURL

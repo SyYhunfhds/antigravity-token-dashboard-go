@@ -5,6 +5,7 @@ dashboard:
     port: 18765                # 本地回环监听端口 (1-65535)，修改后需重启生效
     interval_seconds: 60       # 自动同步周期（秒，最小 5）
     antigravity_dir: ""        # 留空默认自动探测 ~/.gemini/antigravity
+    headless: false            # 无头纯遥测模式（仅后台上报，不监听 HTTP 端口；可随时通过托盘一键启动 Web）
   logger:
     path: ""                   # 日志输出目录，留空默认使用进程当前工作目录
     rotate_size_mb: 10         # 单文件轮转上限 (MB)

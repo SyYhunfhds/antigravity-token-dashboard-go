@@ -3,14 +3,18 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -66,10 +70,48 @@ const (
 	valMimeHTML  hdrVal = "text/html; charset=utf-8"
 )
 
-// Server wraps the GoFrame v2 HTTP server with embedded static assets and dashboard APIs.
+type srvConst string
+
+const (
+	srvPrefix   srvConst = "antigravity-dashboard-go"
+	loopHost    srvConst = "127.0.0.1"
+	tcpNet      srvConst = "tcp"
+	httpScheme  srvConst = "http://"
+	themeFile   srvConst = "theme.txt"
+	readyErrMsg srvConst = "HTTP 服务端口监听就绪超时"
+)
+
+type portBound int
+
+const (
+	minPort portBound = 1
+	maxPort portBound = 65535
+)
+
+type waitSpan time.Duration
+
+const (
+	dialTimeout  waitSpan = waitSpan(80 * time.Millisecond)
+	readyWaitMax waitSpan = waitSpan(2 * time.Second)
+	readyPollGap waitSpan = waitSpan(20 * time.Millisecond)
+)
+
+var (
+	srvSeq atomic.Uint64
+)
+
+// StateFunc receives HTTP server running state and active port updates.
+type StateFunc func(running bool, port int)
+
+// Server wraps the GoFrame v2 HTTP server with hot start/stop lifecycle control.
 type Server struct {
+	mu             sync.Mutex
 	gfServer       *ghttp.Server
+	running        bool
+	port           int
+	onState        []StateFunc
 	cfg            *config.AppConfig
+	cfgMgr         *config.Manager
 	log            *glog.Logger
 	themePath      string
 	sched          *syncer.Scheduler
@@ -81,6 +123,10 @@ type Server struct {
 // NewServerWithInjector constructs the HTTP Server via samber/do.
 func NewServerWithInjector(i do.Injector) (*Server, error) {
 	cfg, err := do.Invoke[*config.AppConfig](i)
+	if err != nil {
+		return nil, err
+	}
+	cfgMgr, err := do.Invoke[*config.Manager](i)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +142,7 @@ func NewServerWithInjector(i do.Injector) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return New(cfg, log, sched, ctrl), nil
+	return New(cfg, cfgMgr, log, sched, ctrl), nil
 }
 
 // Package registers Server into a samber/do injector.
@@ -106,35 +152,62 @@ var Package = do.Package(
 
 func New(
 	cfg *config.AppConfig,
+	cfgMgr *config.Manager,
 	log *glog.Logger,
 	sched *syncer.Scheduler,
 	ctrl *dashboard.ControllerV1,
 ) *Server {
 	var (
-		s = g.Server("antigravity-dashboard-go")
-	)
-	{
-		s.SetAddr(fmt.Sprintf("127.0.0.1:%d", cfg.Port))
-		s.SetLogger(log)
-		s.SetAccessLogEnabled(false)
-		s.SetErrorLogEnabled(true)
-		s.SetDumpRouterMap(false)
-	}
-
-	var (
 		srv = &Server{
-			gfServer:  s,
 			cfg:       cfg,
+			cfgMgr:    cfgMgr,
 			log:       log,
-			themePath: filepath.Join(cfg.StateDir, "theme.txt"),
+			themePath: filepath.Join(cfg.StateDir, string(themeFile)),
 			sched:     sched,
 			ctrl:      ctrl,
 			dashFS:    assets.DashboardFS(),
 		}
 	)
 	srv.lastActiveUnix.Store(time.Now().Unix())
-	srv.registerRoutes()
 	return srv
+}
+
+// PickPort returns requested if free on 127.0.0.1, otherwise picks an available ephemeral port.
+func PickPort(requested int) int {
+	var (
+		preferred = config.DefaultPort
+	)
+	if requested >= int(minPort) && requested <= int(maxPort) {
+		preferred = requested
+	}
+	if ln, err := net.Listen(string(tcpNet), net.JoinHostPort(string(loopHost), strconv.Itoa(preferred))); err == nil {
+		_ = ln.Close()
+		return preferred
+	}
+	ln, err := net.Listen(string(tcpNet), net.JoinHostPort(string(loopHost), "0"))
+	if err != nil {
+		return preferred
+	}
+	var (
+		p = ln.Addr().(*net.TCPAddr).Port
+	)
+	_ = ln.Close()
+	return p
+}
+
+func waitReady(port int) bool {
+	var (
+		addr     = net.JoinHostPort(string(loopHost), strconv.Itoa(port))
+		deadline = time.Now().Add(time.Duration(readyWaitMax))
+	)
+	for time.Now().Before(deadline) {
+		if conn, err := net.DialTimeout(string(tcpNet), addr, time.Duration(dialTimeout)); err == nil {
+			_ = conn.Close()
+			return true
+		}
+		time.Sleep(time.Duration(readyPollGap))
+	}
+	return false
 }
 
 func (srv *Server) touchActive() {
@@ -144,10 +217,7 @@ func (srv *Server) touchActive() {
 	}
 }
 
-func (srv *Server) registerRoutes() {
-	var (
-		s = srv.gfServer
-	)
+func (srv *Server) registerRoutes(s *ghttp.Server) {
 
 	// Global middleware: Cache-Control: no-store
 	s.Use(func(r *ghttp.Request) {
@@ -216,12 +286,164 @@ func (srv *Server) rawJSONResponseMiddleware(r *ghttp.Request) {
 	}
 }
 
-func (srv *Server) Start() error {
-	return srv.gfServer.Start()
+// OnState registers a callback invoked whenever the HTTP server starts or stops.
+func (srv *Server) OnState(fn func(running bool, port int)) {
+	if fn == nil {
+		return
+	}
+	srv.mu.Lock()
+	srv.onState = append(srv.onState, fn)
+	srv.mu.Unlock()
 }
 
+// Running reports whether the HTTP server is currently listening.
+func (srv *Server) Running() bool {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	return srv.running
+}
+
+// Port returns the currently active HTTP port, or 0 when stopped.
+func (srv *Server) Port() int {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if !srv.running {
+		return 0
+	}
+	return srv.port
+}
+
+// URL returns the base HTTP URL (http://127.0.0.1:<port>), or empty string when stopped.
+func (srv *Server) URL() string {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if !srv.running || srv.port <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s%s:%d", string(httpScheme), string(loopHost), srv.port)
+}
+
+func (srv *Server) emitState(cbs []StateFunc, running bool, port int) {
+	for _, cb := range cbs {
+		cb(running, port)
+	}
+}
+
+// Start starts a fresh GoFrame HTTP server instance on an available local port and waits until ready.
+func (srv *Server) Start() (int, error) {
+	srv.mu.Lock()
+	if srv.running {
+		var (
+			p = srv.port
+		)
+		srv.mu.Unlock()
+		return p, nil
+	}
+
+	var (
+		preferred = srv.cfg.PreferredPort
+	)
+	if preferred <= 0 {
+		preferred = srv.cfg.Port
+	}
+	var (
+		port = PickPort(preferred)
+		name = fmt.Sprintf("%s-%d", string(srvPrefix), srvSeq.Add(1))
+		s    = g.Server(name)
+	)
+	{
+		srv.cfg.Port = port
+		srv.cfg.ListeningPort = port
+		s.SetAddr(fmt.Sprintf("%s:%d", string(loopHost), port))
+		s.SetLogger(srv.log)
+		s.SetAccessLogEnabled(false)
+		s.SetErrorLogEnabled(true)
+		s.SetDumpRouterMap(false)
+		srv.registerRoutes(s)
+	}
+	if srv.cfgMgr != nil {
+		srv.cfgMgr.SetListeningPort(port)
+	}
+	if srv.sched != nil {
+		srv.sched.SetWebOn(true)
+	}
+
+	if err := s.Start(); err != nil {
+		srv.cfg.ListeningPort = 0
+		if srv.cfgMgr != nil {
+			srv.cfgMgr.SetListeningPort(0)
+		}
+		if srv.sched != nil {
+			srv.sched.SetWebOn(false)
+		}
+		srv.mu.Unlock()
+		return 0, err
+	}
+	if !waitReady(port) {
+		_ = s.Shutdown()
+		srv.cfg.ListeningPort = 0
+		if srv.cfgMgr != nil {
+			srv.cfgMgr.SetListeningPort(0)
+		}
+		if srv.sched != nil {
+			srv.sched.SetWebOn(false)
+		}
+		srv.mu.Unlock()
+		return 0, errors.New(string(readyErrMsg))
+	}
+
+	var (
+		cbs = append([]StateFunc(nil), srv.onState...)
+	)
+	{
+		srv.gfServer = s
+		srv.running = true
+		srv.port = port
+	}
+	srv.mu.Unlock()
+
+	srv.emitState(cbs, true, port)
+	return port, nil
+}
+
+// Stop gracefully stops the HTTP server, releases its port and cached Web payloads, and switches back to telemetry-only mode.
+func (srv *Server) Stop() error {
+	srv.mu.Lock()
+	if !srv.running {
+		srv.mu.Unlock()
+		return nil
+	}
+	var (
+		s   = srv.gfServer
+		cbs = append([]StateFunc(nil), srv.onState...)
+	)
+	{
+		srv.gfServer = nil
+		srv.running = false
+		srv.port = 0
+		srv.cfg.ListeningPort = 0
+	}
+	if srv.cfgMgr != nil {
+		srv.cfgMgr.SetListeningPort(0)
+	}
+	var (
+		err error
+	)
+	if s != nil {
+		err = s.Shutdown()
+	}
+	if srv.sched != nil {
+		srv.sched.SetWebOn(false)
+	}
+	srv.mu.Unlock()
+
+	srv.emitState(cbs, false, 0)
+	return err
+}
+
+// Shutdown aliases Stop for backward compatibility.
 func (srv *Server) Shutdown() error {
-	return srv.gfServer.Shutdown()
+	return srv.Stop()
 }
 
 func (srv *Server) handleIndex(r *ghttp.Request) {

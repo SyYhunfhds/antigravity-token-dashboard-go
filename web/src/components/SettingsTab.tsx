@@ -97,7 +97,10 @@ const COMPRESS_OPTIONS = [
 
 function cloneSettings(s: DashboardSettings): DashboardSettings {
   return {
-    server: { ...s.server },
+    server: {
+      ...s.server,
+      headless: Boolean(s.server?.headless),
+    },
     logger: { ...s.logger },
     telemetry: { ...s.telemetry },
     update: s.update ? { ...s.update } : { ...DEFAULT_UPDATE_SETTINGS },
@@ -301,11 +304,15 @@ export function SettingsTab({
     setSaveError('');
     setSaveSuccess('');
     try {
+      const prevHeadless = Boolean(response?.settings?.server?.headless);
+      const nextHeadless = Boolean(draft.server.headless);
+      const switchedToHeadless = !androidMode && !prevHeadless && nextHeadless;
       const payload: DashboardSettings = {
         server: {
           port: Math.trunc(draft.server.port),
           interval_seconds: Math.trunc(draft.server.interval_seconds),
           antigravity_dir: draft.server.antigravity_dir.trim(),
+          headless: nextHeadless,
         },
         logger: {
           path: draft.logger.path.trim(),
@@ -339,7 +346,11 @@ export function SettingsTab({
       setRestartRequired(Boolean(updated.restart_required));
       const reloadedList = (updated.reloaded || []).map((k) => RELOAD_LABELS[k] || k);
       const reloadedText = reloadedList.length > 0 ? `并热重载：${reloadedList.join('、')}` : '';
-      setSaveSuccess(`配置已保存${reloadedText}${updated.restart_required ? '（部分改动需重启程序生效）' : ''}。`);
+      const headlessNote = switchedToHeadless
+        ? '，下次启动将默认以纯遥测模式运行（当前页面保持打开）'
+        : '';
+      const restartNote = updated.restart_required ? '（部分改动需重启程序生效）' : '';
+      setSaveSuccess(`配置已保存${reloadedText}${headlessNote}${restartNote}。`);
       onSettingsSaved?.(updated);
     } catch (err) {
       setSaveError(err instanceof Error ? `保存失败：${err.message}` : '保存配置失败，请重试。');
@@ -1176,7 +1187,32 @@ export function SettingsTab({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="space-y-4">
+          <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subdock)] px-4 py-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                默认纯遥测模式（无头启动）
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                开启后下次启动仅在后台静默采集与上报，不监听本地 HTTP 端口、不生成前端缓存、不自动打开浏览器；随时可通过系统托盘一键启停 Web 面板。
+              </div>
+            </div>
+            <input
+              id="cfg-server-headless"
+              type="checkbox"
+              checked={Boolean(draft.server.headless)}
+              onChange={(e) =>
+                setDraft((prev) =>
+                  prev
+                    ? { ...prev, server: { ...prev.server, headless: e.target.checked } }
+                    : prev,
+                )
+              }
+              className="h-4 w-4 shrink-0 accent-blue-600"
+            />
+          </label>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div>
             <label htmlFor="cfg-port" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
               本地监听端口 (1–65535)
@@ -1237,6 +1273,7 @@ export function SettingsTab({
               placeholder="留空则自动探测 ~/.gemini/antigravity"
               className={inputCls}
             />
+          </div>
           </div>
         </div>
       </section>
